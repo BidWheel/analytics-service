@@ -110,13 +110,26 @@ POSTGRES_PORT=5433 pytest      # PowerShell: $env:POSTGRES_PORT='5433'; pytest
 cp .env.example .env
 docker compose up --build
 ```
-Compose also starts a `worker` service running `process-events --watch`.
+Compose runs a one-off `migrate` service (`alembic upgrade head`) first; `api` and `worker`
+start only after it completes successfully. The `worker` service runs `process-events --watch`.
 
 ## Migrations
+The application image does **not** run migrations on start: with several replicas that would
+race. Apply them as a separate deploy step, once per release, *before* rolling out the new version:
 ```bash
-alembic revision --autogenerate -m "message"
-alembic upgrade head
+alembic revision --autogenerate -m "message"   # create a migration
+alembic upgrade head                            # deploy step (or: docker compose run --rm migrate)
 ```
+Keep migrations backward compatible with the previous app version (add before use, remove after).
+
+## CI/CD
+GitHub Actions (`.github/workflows/`):
+- `ci.yml` (push to `main`, pull requests): `lint` (flake8), `test` (pytest against a Postgres
+  service), `migrations` (`upgrade head` -> `downgrade base` -> `upgrade head` on an empty DB)
+  and `docker` (image build, after the other jobs pass).
+- `deploy.yml` (manual): the `migrate` job applies migrations first; the `deploy` job runs only
+  if it succeeded. The rollout command is a placeholder to replace with the real one. Set the
+  `POSTGRES_*` secrets in the GitHub environments (`staging`, `production`).
 
 ## Notes
 The initial schema is a draft; it must be confirmed with the Data Analyst
