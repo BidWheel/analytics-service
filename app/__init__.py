@@ -2,7 +2,7 @@ import logging
 
 from flask import Flask
 
-from app.api import events, health
+from app.api import events, health, reports
 from app.cli import register_cli
 from app.core.config import get_settings
 from app.core.errors import register_error_handlers
@@ -18,6 +18,7 @@ def create_app() -> Flask:
     register_error_handlers(app)
     app.register_blueprint(health.bp)
     app.register_blueprint(events.bp)
+    app.register_blueprint(reports.bp)
     register_cli(app)
 
     @app.teardown_appcontext

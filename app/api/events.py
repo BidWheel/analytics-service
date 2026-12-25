@@ -1,9 +1,14 @@
+import uuid
+
 from flask import Blueprint, jsonify, request
 
-from app.core.errors import AppError
+from app.core.errors import AppError, NotFoundError
 from app.db.session import get_db
 from app.schemas.event import EventCreate, EventRead
+from app.schemas.pagination import PageMeta
+from app.schemas.query import EventFilters
 from app.services.event_processing import ingest_event
+from app.services.queries import get_event, list_events
 
 bp = Blueprint("events", __name__, url_prefix="/events")
 
@@ -16,3 +21,21 @@ def create_event():
     data = EventCreate.model_validate(body)  # ValidationError -> 422 handler
     event = ingest_event(get_db(), data)
     return jsonify(EventRead.model_validate(event).model_dump(mode="json")), 201
+
+
+@bp.get("")
+def list_events_endpoint():
+    filters = EventFilters.model_validate(request.args.to_dict())  # -> 422 on bad params
+    events, total = list_events(get_db(), filters)
+    return jsonify(
+        items=[EventRead.model_validate(e).model_dump(mode="json") for e in events],
+        pagination=PageMeta.build(filters.page, filters.page_size, total).model_dump(),
+    )
+
+
+@bp.get("/<uuid:event_id>")
+def get_event_endpoint(event_id: uuid.UUID):
+    event = get_event(get_db(), event_id)
+    if event is None:
+        raise NotFoundError(f"Event {event_id} not found")
+    return jsonify(EventRead.model_validate(event).model_dump(mode="json"))

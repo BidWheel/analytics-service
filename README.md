@@ -27,7 +27,29 @@ cp .env.example .env
 alembic upgrade head
 flask --app wsgi run --debug --port 8000
 ```
-Health: `GET /health` · Ingest: `POST /events`
+Health: `GET /health` · Ingest: `POST /events` · Read: `GET /events`, `GET /events/<id>` ·
+Report: `GET /reports/daily`
+
+## Reading data
+All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)
+and return `{"items": [...], "pagination": {"page", "page_size", "total", "pages"}}`.
+Invalid or unknown query parameters give `422` in the common error format.
+
+`GET /events` — newest first (by `occurred_at`). Optional filters: `event_type`, `source`,
+`user_id`, `session_id`, `status` (`pending|processed|failed`), `occurred_from` (inclusive) and
+`occurred_to` (exclusive); the latter two are timezone-aware ISO datetimes (URL-encode `+`,
+e.g. `2026-12-25T00:00:00Z`).
+
+`GET /events/<id>` — a single event (`404` if it does not exist).
+
+`GET /reports/daily` — rows of `daily_event_stats` (`day`, `event_type`, `count`) ordered by day.
+Optional: `date_from`, `date_to` (inclusive, `YYYY-MM-DD`, UTC days), `event_type`. The response
+also contains `totals` (`count` and `by_event_type`) for the whole period, not just the page.
+Only processed events are counted, so run the worker first.
+```bash
+curl "localhost:8000/events?event_type=click&status=processed&page=2&page_size=20"
+curl "localhost:8000/reports/daily?date_from=2026-12-01&date_to=2026-12-31"
+```
 
 ## Event processing
 `POST /events` stores events as `pending`. The worker command picks them up (oldest first),

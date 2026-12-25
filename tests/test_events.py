@@ -118,8 +118,9 @@ def test_create_event_body_must_be_json_object(client, db_session):
     assert _count(db_session) == 0
 
 
-def test_events_rejects_get(client):
-    response = client.get("/events")
+def test_events_rejects_unsupported_methods(client):
+    for method in (client.put, client.patch, client.delete):
+        response = method("/events")
 
-    assert response.status_code == 405
-    assert response.get_json()["error"]["code"] == "method_not_allowed"
+        assert response.status_code == 405
+        assert response.get_json()["error"]["code"] == "method_not_allowed"
