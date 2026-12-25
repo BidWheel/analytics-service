@@ -35,6 +35,17 @@ flake8
 ```
 Config is in `.flake8` (max line length 100, migrations excluded).
 
+## Tests
+Tests (pytest) run against a real PostgreSQL, in a separate database that is **never** the
+dev one: `analytics_test` by default (override with `TEST_POSTGRES_DB`). The database is
+created automatically; tables are created/dropped by the test session. Connection settings
+come from the usual `POSTGRES_*` variables / `.env`.
+```bash
+pip install -r requirements-dev.txt
+docker run -d --name analytics-test-db -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgres:16-alpine
+POSTGRES_PORT=5433 pytest      # PowerShell: $env:POSTGRES_PORT='5433'; pytest
+```
+
 ## Docker
 ```bash
 cp .env.example .env
