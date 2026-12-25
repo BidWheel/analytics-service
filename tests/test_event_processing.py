@@ -1,0 +1,189 @@
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+
+from app.models import DailyEventStat, Event, EventStatus
+from app.services import event_processing
+from app.services.event_processing import process_pending_events
+
+
+@pytest.fixture(autouse=True)
+def isolated_processors(monkeypatch):
+    monkeypatch.setattr(event_processing, "_processors", {})
+
+
+@pytest.fixture
+def make_event(db_session):
+    base = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+
+    def _make(event_type="page_view", occurred_at=None, status=EventStatus.pending, offset=0):
+        event = Event(
+            event_type=event_type,
+            source="web",
+            payload={},
+            occurred_at=occurred_at or base,
+            received_at=base + timedelta(seconds=offset),
+            status=status,
+        )
+        db_session.add(event)
+        db_session.commit()
+        return event.id
+
+    return _make
+
+
+def _stats(db_session):
+    db_session.expire_all()
+    rows = db_session.scalars(select(DailyEventStat)).all()
+    return {(r.day, r.event_type): r.count for r in rows}
+
+
+def _status(db_session, event_id):
+    db_session.expire_all()
+    return db_session.get(Event, event_id).status
+
+
+def test_pending_events_are_processed_and_aggregated(db_session, make_event):
+    ids = [make_event("page_view", offset=i) for i in range(3)] + [make_event("click", offset=9)]
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.failed) == (4, 0)
+    assert _stats(db_session) == {
+        (date(2026, 12, 25), "page_view"): 3,
+        (date(2026, 12, 25), "click"): 1,
+    }
+    assert all(_status(db_session, i) == EventStatus.processed for i in ids)
+
+
+def test_events_are_bucketed_by_utc_day(db_session, make_event):
+    # 23:30 at UTC-05:00 is already the next day in UTC
+    tz = timezone(timedelta(hours=-5))
+    make_event(occurred_at=datetime(2026, 12, 24, 23, 30, tzinfo=tz))
+    make_event(occurred_at=datetime(2026, 12, 25, 1, 0, tzinfo=timezone.utc))
+
+    process_pending_events(db_session)
+
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 2}
+
+
+def test_counts_accumulate_across_runs(db_session, make_event):
+    make_event()
+    process_pending_events(db_session)
+    make_event()
+    process_pending_events(db_session)
+
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 2}
+
+
+def test_processing_is_idempotent(db_session, make_event):
+    make_event()
+
+    process_pending_events(db_session)
+    second = process_pending_events(db_session)
+
+    assert second.total == 0
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 1}
+
+
+def test_non_pending_events_are_ignored(db_session, make_event):
+    done = make_event(status=EventStatus.processed)
+    failed = make_event(status=EventStatus.failed)
+
+    result = process_pending_events(db_session)
+
+    assert result.total == 0
+    assert _stats(db_session) == {}
+    assert _status(db_session, done) == EventStatus.processed
+    assert _status(db_session, failed) == EventStatus.failed
+
+
+def test_batches_and_limit(db_session, make_event):
+    ids = [make_event(offset=i) for i in range(5)]
+
+    result = process_pending_events(db_session, batch_size=2, max_events=3)
+
+    assert result.processed == 3
+    # oldest first
+    assert [_status(db_session, i) for i in ids] == [EventStatus.processed] * 3 + [
+        EventStatus.pending
+    ] * 2
+
+    rest = process_pending_events(db_session, batch_size=2)
+    assert rest.processed == 2
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 5}
+
+
+def test_invalid_batch_size(db_session):
+    with pytest.raises(ValueError):
+        process_pending_events(db_session, batch_size=0)
+
+
+def test_registered_processor_is_called(db_session, make_event):
+    seen = []
+
+    class Recorder:
+        def process(self, db, event):
+            seen.append(event.id)
+
+    event_processing.register_processor("click", Recorder())
+    click_id = make_event("click")
+    make_event("page_view")
+
+    process_pending_events(db_session)
+
+    assert seen == [click_id]
+    assert sum(_stats(db_session).values()) == 2
+
+
+def test_failing_event_is_marked_failed_and_does_not_affect_others(db_session, make_event):
+    class Boom:
+        def process(self, db, event):
+            raise RuntimeError("boom")
+
+    event_processing.register_processor("broken", Boom())
+    bad = make_event("broken", offset=0)
+    good = make_event("page_view", offset=1)
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.failed) == (1, 1)
+    assert _status(db_session, bad) == EventStatus.failed
+    assert _status(db_session, good) == EventStatus.processed
+    # the failed event must not be counted
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 1}
+
+
+def test_failure_after_partial_work_is_rolled_back(db_session, make_event):
+    class WritesThenFails:
+        def process(self, db, event):
+            event_processing.increment_daily_stat(db, date(2000, 1, 1), "side_effect")
+            raise RuntimeError("boom")
+
+    event_processing.register_processor("partial", WritesThenFails())
+    make_event("partial")
+
+    process_pending_events(db_session)
+
+    assert _stats(db_session) == {}
+
+
+def test_cli_processes_events(app, db_session, make_event):
+    make_event()
+    make_event()
+
+    result = app.test_cli_runner().invoke(args=["process-events", "--batch-size", "1"])
+
+    assert result.exit_code == 0, result.output
+    assert "processed=2 failed=0" in result.output
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 2}
+
+
+def test_end_to_end_ingest_then_process(app, client, db_session, valid_event):
+    assert client.post("/events", json=valid_event).status_code == 201
+
+    result = app.test_cli_runner().invoke(args=["process-events"])
+
+    assert "processed=1 failed=0" in result.output
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 1}

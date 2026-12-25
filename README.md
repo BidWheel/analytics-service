@@ -13,7 +13,8 @@ app/
   db/                engine/session, declarative base
   models/            ORM models (events, daily_event_stats)
   schemas/           Pydantic schemas
-  services/          event processing structure (no business logic yet)
+  services/          event ingestion and processing (daily aggregation)
+  cli.py             Flask CLI commands (process-events)
 alembic/             migrations
 wsgi.py              WSGI entrypoint
 ```
@@ -27,6 +28,19 @@ alembic upgrade head
 flask --app wsgi run --debug --port 8000
 ```
 Health: `GET /health` · Ingest: `POST /events`
+
+## Event processing
+`POST /events` stores events as `pending`. The worker command picks them up (oldest first),
+runs the processor registered for the event type (if any), increments
+`daily_event_stats` (bucketed by UTC day of `occurred_at`) and sets the status to `processed`.
+If an event fails, its changes are rolled back and it is marked `failed` (it is not retried
+automatically). Rows are claimed with `FOR UPDATE SKIP LOCKED`, so several workers can run
+in parallel.
+```bash
+flask --app wsgi process-events                  # process all pending events and exit (cron)
+flask --app wsgi process-events --watch          # long-running worker, polls every 5s
+flask --app wsgi process-events --batch-size 500 --limit 10000 --interval 2
+```
 
 ## Linting
 ```bash
@@ -51,6 +65,7 @@ POSTGRES_PORT=5433 pytest      # PowerShell: $env:POSTGRES_PORT='5433'; pytest
 cp .env.example .env
 docker compose up --build
 ```
+Compose also starts a `worker` service running `process-events --watch`.
 
 ## Migrations
 ```bash

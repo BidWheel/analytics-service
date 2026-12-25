@@ -1,0 +1,56 @@
+"""Flask CLI commands (``flask --app wsgi <command>``)."""
+import logging
+import signal
+import threading
+
+import click
+from flask import Flask
+
+from app.db.session import SessionLocal
+from app.services.event_processing import process_pending_events
+
+logger = logging.getLogger(__name__)
+
+
+def _run_once(batch_size: int, limit: int | None):
+    db = SessionLocal()
+    try:
+        return process_pending_events(db, batch_size=batch_size, max_events=limit)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        SessionLocal.remove()
+
+
+def register_cli(app: Flask) -> None:
+    @app.cli.command("process-events")
+    @click.option("--batch-size", default=100, show_default=True, type=click.IntRange(min=1),
+                  help="Events claimed and committed per transaction.")
+    @click.option("--limit", default=None, type=click.IntRange(min=1),
+                  help="Stop after this many events (per run).")
+    @click.option("--watch", is_flag=True,
+                  help="Keep running: poll for new pending events until stopped.")
+    @click.option("--interval", default=5.0, show_default=True, type=click.FloatRange(min=0.1),
+                  help="Seconds to sleep between polls when --watch is used.")
+    def process_events(batch_size, limit, watch, interval):
+        """Process pending events: update daily_event_stats and event status."""
+        if not watch:
+            result = _run_once(batch_size, limit)
+            click.echo(f"processed={result.processed} failed={result.failed}")
+            return
+
+        stop = threading.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stop.set())
+        logger.info("Event worker started (interval=%ss, batch_size=%s)", interval, batch_size)
+        while not stop.is_set():
+            try:
+                result = _run_once(batch_size, limit)
+            except Exception:
+                logger.exception("Event worker iteration failed")
+            else:
+                if result.total:
+                    continue  # there may be more work: poll again immediately
+            stop.wait(interval)
+        logger.info("Event worker stopped")
