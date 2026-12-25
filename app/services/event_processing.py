@@ -2,17 +2,24 @@
 
 Ingestion stores raw events as ``pending``. Processing (run by the worker command) picks up
 pending events, runs the optional per-type processor, adds the event to the daily statistics
-and marks it ``processed`` (or ``failed`` if anything went wrong).
+and marks it ``processed``.
+
+A failed attempt is recorded (``attempts``, ``last_error``, ``last_attempt_at``) and the event
+stays ``pending`` with ``next_retry_at`` set (exponential backoff). When ``EVENT_MAX_ATTEMPTS``
+attempts are used up the event becomes ``failed`` and is not retried automatically; it can be
+re-queued with ``requeue_failed_events``.
 """
 import logging
 from dataclasses import dataclass
-from datetime import date, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
+from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import ConflictError
 from app.models import DailyEventStat, Event, EventStatus
 from app.schemas.event import EventCreate
@@ -73,14 +80,30 @@ def ingest_event(db: Session, data: EventCreate) -> tuple[Event, bool]:
     return event, False
 
 
+MAX_ERROR_LENGTH = 2000
+
+
 @dataclass
 class ProcessingResult:
     processed: int = 0
-    failed: int = 0
+    retried: int = 0  # attempt failed, a retry is scheduled
+    failed: int = 0  # attempt failed and the attempts are exhausted
 
     @property
     def total(self) -> int:
-        return self.processed + self.failed
+        return self.processed + self.retried + self.failed
+
+
+def retry_delay(attempts: int) -> timedelta:
+    """Backoff before the next attempt, given how many attempts were already made."""
+    settings = get_settings()
+    exponent = min(max(attempts - 1, 0), 30)
+    seconds = settings.event_retry_base_delay_seconds * (2 ** exponent)
+    return timedelta(seconds=min(seconds, settings.event_retry_max_delay_seconds))
+
+
+def _format_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:MAX_ERROR_LENGTH]
 
 
 def event_day(event: Event) -> date:
@@ -111,18 +134,38 @@ def process_event(db: Session, event: Event) -> None:
     increment_daily_stat(db, event_day(event), event.event_type)
 
 
-def _process_one(db: Session, event: Event) -> bool:
-    """Process an event atomically (savepoint) and set its final status."""
+def _process_one(db: Session, event: Event) -> str:
+    """Process an event atomically (savepoint) and record the outcome.
+
+    Returns ``"processed"``, ``"retried"`` (retry scheduled) or ``"failed"`` (gave up).
+    """
+    now = datetime.now(timezone.utc)
     try:
         with db.begin_nested():
             process_event(db, event)
             event.status = EventStatus.processed
-    except Exception:
+            event.attempts += 1
+            event.last_attempt_at = now
+            event.next_retry_at = None
+            event.last_error = None
+    except Exception as exc:
         # The savepoint rolled back: neither the stats nor the status change were kept.
         logger.exception("Event processing failed id=%s type=%s", event.id, event.event_type)
-        event.status = EventStatus.failed
-        return False
-    return True
+        event.attempts += 1
+        event.last_attempt_at = now
+        event.last_error = _format_error(exc)
+        if event.attempts >= get_settings().event_max_attempts:
+            event.status = EventStatus.failed
+            event.next_retry_at = None
+            logger.error("Event gave up after %d attempts id=%s", event.attempts, event.id)
+            return "failed"
+        event.next_retry_at = now + retry_delay(event.attempts)
+        logger.warning(
+            "Event retry scheduled id=%s attempt=%d at=%s",
+            event.id, event.attempts, event.next_retry_at.isoformat(),
+        )
+        return "retried"
+    return "processed"
 
 
 def process_pending_events(
@@ -132,7 +175,8 @@ def process_pending_events(
 
     Rows are claimed with ``FOR UPDATE SKIP LOCKED`` so several workers can run in parallel
     without handling the same event twice. Every batch is committed as a unit; a failing
-    event is marked ``failed`` and does not affect the others.
+    event does not affect the others. Events waiting for a retry (``next_retry_at`` in the
+    future) are skipped until due.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
@@ -141,7 +185,10 @@ def process_pending_events(
         limit = batch_size if max_events is None else min(batch_size, max_events - result.total)
         events = db.scalars(
             select(Event)
-            .where(Event.status == EventStatus.pending)
+            .where(
+                Event.status == EventStatus.pending,
+                or_(Event.next_retry_at.is_(None), Event.next_retry_at <= func.now()),
+            )
             .order_by(Event.received_at, Event.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
@@ -149,11 +196,46 @@ def process_pending_events(
         if not events:
             break
         for event in events:
-            if _process_one(db, event):
-                result.processed += 1
-            else:
-                result.failed += 1
+            outcome = _process_one(db, event)
+            setattr(result, outcome, getattr(result, outcome) + 1)
         db.commit()
     if result.total:
-        logger.info("Processed events: ok=%d failed=%d", result.processed, result.failed)
+        logger.info(
+            "Processed events: ok=%d retry_scheduled=%d failed=%d",
+            result.processed, result.retried, result.failed,
+        )
     return result
+
+
+def requeue_failed_events(
+    db: Session,
+    event_ids: list[UUID] | None = None,
+    event_type: str | None = None,
+    limit: int | None = None,
+) -> int:
+    """Put ``failed`` events back to ``pending`` with a fresh attempt budget.
+
+    ``last_error`` is kept for diagnostics until the next attempt overwrites it. Returns the
+    number of re-queued events.
+    """
+    stmt = (
+        select(Event)
+        .where(Event.status == EventStatus.failed)
+        .order_by(Event.received_at, Event.id)
+        .with_for_update(skip_locked=True)
+    )
+    if event_ids is not None:
+        stmt = stmt.where(Event.id.in_(event_ids))
+    if event_type is not None:
+        stmt = stmt.where(Event.event_type == event_type)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    events = db.scalars(stmt).all()
+    for event in events:
+        event.status = EventStatus.pending
+        event.attempts = 0
+        event.next_retry_at = None
+    db.commit()
+    if events:
+        logger.info("Re-queued %d failed events", len(events))
+    return len(events)

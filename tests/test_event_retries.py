@@ -1,0 +1,292 @@
+import uuid
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select, update
+
+from app.core.config import get_settings
+from app.models import DailyEventStat, Event, EventStatus
+from app.services import event_processing
+from app.services.event_processing import (
+    process_pending_events,
+    requeue_failed_events,
+    retry_delay,
+)
+
+BASE_DELAY = 60.0
+MAX_ATTEMPTS = 3
+
+
+@pytest.fixture(autouse=True)
+def retry_settings(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "event_max_attempts", MAX_ATTEMPTS)
+    monkeypatch.setattr(settings, "event_retry_base_delay_seconds", BASE_DELAY)
+    monkeypatch.setattr(settings, "event_retry_max_delay_seconds", 300.0)
+    monkeypatch.setattr(event_processing, "_processors", {})
+
+
+class Flaky:
+    """Fails the first ``failures`` calls, then succeeds."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    def process(self, db, event):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError("boom")
+
+
+@pytest.fixture
+def make_event(db_session):
+    def _make(event_type="flaky", status=EventStatus.pending):
+        event = Event(
+            event_type=event_type,
+            source="web",
+            payload={},
+            occurred_at=datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc),
+            status=status,
+        )
+        db_session.add(event)
+        db_session.commit()
+        return event.id
+
+    return _make
+
+
+def _get(db_session, event_id):
+    db_session.expire_all()
+    return db_session.get(Event, event_id)
+
+
+def _make_due(db_session, event_id):
+    """Pretend the backoff has elapsed."""
+    db_session.execute(
+        update(Event)
+        .where(Event.id == event_id)
+        .values(next_retry_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+    )
+    db_session.commit()
+
+
+def _stats(db_session):
+    db_session.expire_all()
+    return {(r.day, r.event_type): r.count for r in db_session.scalars(select(DailyEventStat))}
+
+
+def test_failed_attempt_is_recorded_and_retry_scheduled(db_session, make_event):
+    event_processing.register_processor("flaky", Flaky(failures=99))
+    event_id = make_event()
+    before = datetime.now(timezone.utc)
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.retried, result.failed) == (0, 1, 0)
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.pending
+    assert event.attempts == 1
+    assert event.last_error == "RuntimeError: boom"
+    assert event.last_attempt_at >= before
+    assert event.next_retry_at >= before + timedelta(seconds=BASE_DELAY - 1)
+    assert _stats(db_session) == {}
+
+
+def test_event_is_not_retried_before_it_is_due(db_session, make_event):
+    flaky = Flaky(failures=99)
+    event_processing.register_processor("flaky", flaky)
+    event_id = make_event()
+    process_pending_events(db_session)
+
+    second = process_pending_events(db_session)
+
+    assert second.total == 0
+    assert flaky.calls == 1
+    assert _get(db_session, event_id).attempts == 1
+
+
+def test_event_succeeds_on_retry_and_clears_error(db_session, make_event):
+    event_processing.register_processor("flaky", Flaky(failures=1))
+    event_id = make_event()
+    process_pending_events(db_session)
+    _make_due(db_session, event_id)
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.retried, result.failed) == (1, 0, 0)
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.processed
+    assert event.attempts == 2
+    assert event.last_error is None
+    assert event.next_retry_at is None
+    assert _stats(db_session) == {(date(2026, 12, 25), "flaky"): 1}  # counted exactly once
+
+
+def test_event_fails_permanently_after_max_attempts(db_session, make_event):
+    flaky = Flaky(failures=99)
+    event_processing.register_processor("flaky", flaky)
+    event_id = make_event()
+
+    outcomes = []
+    for attempt in range(MAX_ATTEMPTS):
+        if attempt:
+            _make_due(db_session, event_id)
+        outcomes.append(process_pending_events(db_session))
+
+    assert [o.retried for o in outcomes] == [1] * (MAX_ATTEMPTS - 1) + [0]
+    assert outcomes[-1].failed == 1
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.failed
+    assert event.attempts == MAX_ATTEMPTS
+    assert event.last_error == "RuntimeError: boom"
+    assert event.next_retry_at is None
+    assert _stats(db_session) == {}
+    # no more automatic retries
+    assert process_pending_events(db_session).total == 0
+    assert flaky.calls == MAX_ATTEMPTS
+
+
+def test_successful_first_attempt_counts_one_attempt(db_session, make_event):
+    event_id = make_event("page_view")
+
+    process_pending_events(db_session)
+
+    event = _get(db_session, event_id)
+    assert (event.status, event.attempts, event.last_error) == (EventStatus.processed, 1, None)
+
+
+def test_retry_delay_is_exponential_and_capped():
+    assert retry_delay(1) == timedelta(seconds=60)
+    assert retry_delay(2) == timedelta(seconds=120)
+    assert retry_delay(3) == timedelta(seconds=240)
+    assert retry_delay(4) == timedelta(seconds=300)  # capped
+    assert retry_delay(1000) == timedelta(seconds=300)
+
+
+def test_long_error_message_is_truncated(db_session, make_event):
+    class Verbose:
+        def process(self, db, event):
+            raise RuntimeError("x" * 10_000)
+
+    event_processing.register_processor("flaky", Verbose())
+    event_id = make_event()
+
+    process_pending_events(db_session)
+
+    assert len(_get(db_session, event_id).last_error) == event_processing.MAX_ERROR_LENGTH
+
+
+def test_requeue_failed_events(db_session, make_event):
+    failed = make_event(status=EventStatus.failed)
+    pending = make_event(status=EventStatus.pending)
+    done = make_event(status=EventStatus.processed)
+    db_session.execute(
+        update(Event).where(Event.id == failed).values(attempts=3, last_error="RuntimeError: boom")
+    )
+    db_session.commit()
+
+    count = requeue_failed_events(db_session)
+
+    assert count == 1
+    event = _get(db_session, failed)
+    assert (event.status, event.attempts, event.next_retry_at) == (EventStatus.pending, 0, None)
+    assert event.last_error == "RuntimeError: boom"  # kept for diagnostics
+    assert _get(db_session, pending).status == EventStatus.pending
+    assert _get(db_session, done).status == EventStatus.processed
+
+
+def test_requeue_filters(db_session, make_event):
+    a = make_event("a", status=EventStatus.failed)
+    b = make_event("b", status=EventStatus.failed)
+    c = make_event("b", status=EventStatus.failed)
+
+    assert requeue_failed_events(db_session, event_ids=[a]) == 1
+    assert requeue_failed_events(db_session, event_type="b", limit=1) == 1
+    statuses = {i: _get(db_session, i).status for i in (a, b, c)}
+    assert list(statuses.values()).count(EventStatus.failed) == 1
+    assert requeue_failed_events(db_session, event_ids=[uuid.uuid4()]) == 0
+
+
+def test_requeued_event_is_processed_again(db_session, make_event):
+    event_processing.register_processor("flaky", Flaky(failures=MAX_ATTEMPTS))
+    event_id = make_event()
+    for _ in range(MAX_ATTEMPTS):
+        process_pending_events(db_session)
+        _make_due(db_session, event_id)
+    assert _get(db_session, event_id).status == EventStatus.failed
+
+    requeue_failed_events(db_session)
+    result = process_pending_events(db_session)
+
+    assert result.processed == 1
+    event = _get(db_session, event_id)
+    assert (event.status, event.attempts, event.last_error) == (EventStatus.processed, 1, None)
+
+
+def test_cli_retry_failed(app, db_session, make_event):
+    keep = make_event("a", status=EventStatus.failed)
+    other = make_event("b", status=EventStatus.failed)
+
+    result = app.test_cli_runner().invoke(args=["retry-failed", "--event-type", "a"])
+
+    assert result.exit_code == 0, result.output
+    assert "requeued=1" in result.output
+    assert _get(db_session, keep).status == EventStatus.pending
+    assert _get(db_session, other).status == EventStatus.failed
+
+    result = app.test_cli_runner().invoke(args=["retry-failed", "--event-id", str(other)])
+    assert "requeued=1" in result.output
+
+
+def test_cli_process_events_reports_retries(app, db_session, make_event):
+    event_processing.register_processor("flaky", Flaky(failures=99))
+    make_event()
+
+    result = app.test_cli_runner().invoke(args=["process-events"])
+
+    assert "processed=0 retried=1 failed=0" in result.output
+
+
+def test_api_exposes_attempts_and_last_error(client, db_session, make_event):
+    event_processing.register_processor("flaky", Flaky(failures=99))
+    event_id = make_event()
+    process_pending_events(db_session)
+
+    body = client.get(f"/events/{event_id}").get_json()
+
+    assert body["attempts"] == 1
+    assert body["last_error"] == "RuntimeError: boom"
+    assert body["next_retry_at"]
+
+
+def test_api_retry_failed_event(client, db_session, make_event):
+    event_id = make_event(status=EventStatus.failed)
+
+    response = client.post(f"/events/{event_id}/retry")
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert (body["status"], body["attempts"]) == ("pending", 0)
+    assert _get(db_session, event_id).status == EventStatus.pending
+
+
+def test_api_retry_rejects_non_failed_event(client, make_event):
+    event_id = make_event(status=EventStatus.processed)
+
+    response = client.post(f"/events/{event_id}/retry")
+
+    assert response.status_code == 409
+    assert response.get_json()["error"]["code"] == "conflict"
+
+
+def test_api_retry_unknown_event_is_404(client):
+    response = client.post(f"/events/{uuid.uuid4()}/retry")
+
+    assert response.status_code == 404
+
+
+def test_api_retry_requires_api_key(anon_client, make_event):
+    event_id = make_event(status=EventStatus.failed)
+
+    assert anon_client.post(f"/events/{event_id}/retry").status_code == 401

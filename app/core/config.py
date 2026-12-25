@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     # Limits: whole request body and the serialized JSON `payload` of an event, in bytes.
     max_request_bytes: int = 1024 * 1024
     max_payload_bytes: int = 64 * 1024
+    # Event processing retries: total attempts before an event becomes `failed`, and the
+    # exponential backoff (base * 2**(attempt-1), capped) between attempts, in seconds.
+    event_max_attempts: int = 5
+    event_retry_base_delay_seconds: float = 30.0
+    event_retry_max_delay_seconds: float = 3600.0
 
     @property
     def api_key_list(self) -> list[str]:

@@ -44,3 +44,6 @@ class EventRead(BaseModel):
     occurred_at: datetime
     received_at: datetime
     status: EventStatus
+    attempts: int
+    last_error: str | None
+    next_retry_at: datetime | None

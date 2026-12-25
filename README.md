@@ -89,9 +89,26 @@ curl -H "X-API-Key: $API_KEY" "localhost:8000/reports/daily?date_from=2026-12-01
 `POST /events` stores events as `pending`. The worker command picks them up (oldest first),
 runs the processor registered for the event type (if any), increments
 `daily_event_stats` (bucketed by UTC day of `occurred_at`) and sets the status to `processed`.
-If an event fails, its changes are rolled back and it is marked `failed` (it is not retried
-automatically). Rows are claimed with `FOR UPDATE SKIP LOCKED`, so several workers can run
-in parallel.
+Rows are claimed with `FOR UPDATE SKIP LOCKED`, so several workers can run in parallel.
+
+### Retries and error accounting
+Every attempt is recorded on the event: `attempts`, `last_error` (`ExcType: message`, truncated
+to 2000 chars), `last_attempt_at` and `next_retry_at` (all returned by `GET /events`).
+- A failed attempt rolls back its changes; the event stays `pending` and is retried after an
+  exponential backoff: `EVENT_RETRY_BASE_DELAY_SECONDS * 2^(attempt-1)`, capped at
+  `EVENT_RETRY_MAX_DELAY_SECONDS` (defaults: 30s, 1h). The worker skips events until due.
+- After `EVENT_MAX_ATTEMPTS` attempts (default 5) the event becomes `failed` and is no longer
+  retried automatically. Find them with `GET /events?status=failed`.
+- A successful attempt clears `last_error`; stats are counted only once, on success.
+- Re-queue `failed` events (fresh attempt budget, `last_error` kept until the next attempt):
+```bash
+flask --app wsgi retry-failed                       # all failed events
+flask --app wsgi retry-failed --event-type click --limit 100
+flask --app wsgi retry-failed --event-id <uuid>     # repeatable
+curl -X POST localhost:8000/events/<id>/retry -H "X-API-Key: $API_KEY"   # 409 unless failed
+```
+`process-events` prints `processed=N retried=N failed=N` (`retried` = retries scheduled,
+`failed` = gave up).
 ```bash
 flask --app wsgi process-events                  # process all pending events and exit (cron)
 flask --app wsgi process-events --watch          # long-running worker, polls every 5s

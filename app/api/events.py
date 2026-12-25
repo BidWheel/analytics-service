@@ -3,12 +3,12 @@ import uuid
 from flask import Blueprint, jsonify, request
 
 from app.core.auth import require_api_key
-from app.core.errors import AppError, NotFoundError
+from app.core.errors import AppError, ConflictError, NotFoundError
 from app.db.session import get_db
 from app.schemas.event import EventCreate, EventRead
 from app.schemas.pagination import PageMeta
 from app.schemas.query import EventFilters
-from app.services.event_processing import ingest_event
+from app.services.event_processing import ingest_event, requeue_failed_events
 from app.services.queries import get_event, list_events
 
 bp = Blueprint("events", __name__, url_prefix="/events")
@@ -41,4 +41,17 @@ def get_event_endpoint(event_id: uuid.UUID):
     event = get_event(get_db(), event_id)
     if event is None:
         raise NotFoundError(f"Event {event_id} not found")
+    return jsonify(EventRead.model_validate(event).model_dump(mode="json"))
+
+
+@bp.post("/<uuid:event_id>/retry")
+def retry_event_endpoint(event_id: uuid.UUID):
+    """Re-queue a `failed` event (fresh attempt budget); the worker will pick it up."""
+    db = get_db()
+    event = get_event(db, event_id)
+    if event is None:
+        raise NotFoundError(f"Event {event_id} not found")
+    if requeue_failed_events(db, event_ids=[event_id]) == 0:
+        raise ConflictError(f"Event {event_id} is not failed (status: {event.status.value})")
+    db.refresh(event)
     return jsonify(EventRead.model_validate(event).model_dump(mode="json"))

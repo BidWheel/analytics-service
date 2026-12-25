@@ -2,7 +2,7 @@ import enum
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Date, DateTime, Enum, Index, String, func
+from sqlalchemy import BigInteger, Date, DateTime, Enum, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -38,6 +38,12 @@ class Event(Base):
         default=EventStatus.pending,
         server_default=EventStatus.pending.value,
     )
+    # Processing bookkeeping: every attempt counts; a failed attempt keeps the event pending
+    # (with next_retry_at set) until the attempts are exhausted, then it becomes failed.
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(Text)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         Index("ix_events_type_occurred_at", "event_type", "occurred_at"),

@@ -7,7 +7,7 @@ import click
 from flask import Flask
 
 from app.db.session import SessionLocal
-from app.services.event_processing import process_pending_events
+from app.services.event_processing import process_pending_events, requeue_failed_events
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,9 @@ def register_cli(app: Flask) -> None:
         """Process pending events: update daily_event_stats and event status."""
         if not watch:
             result = _run_once(batch_size, limit)
-            click.echo(f"processed={result.processed} failed={result.failed}")
+            click.echo(
+                f"processed={result.processed} retried={result.retried} failed={result.failed}"
+            )
             return
 
         stop = threading.Event()
@@ -54,3 +56,23 @@ def register_cli(app: Flask) -> None:
                     continue  # there may be more work: poll again immediately
             stop.wait(interval)
         logger.info("Event worker stopped")
+
+    @app.cli.command("retry-failed")
+    @click.option("--event-id", "event_ids", multiple=True, type=click.UUID,
+                  help="Re-queue only this event (repeatable).")
+    @click.option("--event-type", default=None, help="Re-queue only events of this type.")
+    @click.option("--limit", default=None, type=click.IntRange(min=1),
+                  help="Re-queue at most this many events (oldest first).")
+    def retry_failed(event_ids, event_type, limit):
+        """Put failed events back to pending with a fresh attempt budget."""
+        db = SessionLocal()
+        try:
+            count = requeue_failed_events(
+                db, event_ids=list(event_ids) or None, event_type=event_type, limit=limit
+            )
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            SessionLocal.remove()
+        click.echo(f"requeued={count}")

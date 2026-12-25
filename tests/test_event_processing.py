@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.models import DailyEventStat, Event, EventStatus
 from app.services import event_processing
 from app.services.event_processing import process_pending_events
@@ -137,7 +138,9 @@ def test_registered_processor_is_called(db_session, make_event):
     assert sum(_stats(db_session).values()) == 2
 
 
-def test_failing_event_is_marked_failed_and_does_not_affect_others(db_session, make_event):
+def test_failing_event_does_not_affect_others(db_session, make_event, monkeypatch):
+    monkeypatch.setattr(get_settings(), "event_max_attempts", 1)  # fail permanently at once
+
     class Boom:
         def process(self, db, event):
             raise RuntimeError("boom")
@@ -148,7 +151,7 @@ def test_failing_event_is_marked_failed_and_does_not_affect_others(db_session, m
 
     result = process_pending_events(db_session)
 
-    assert (result.processed, result.failed) == (1, 1)
+    assert (result.processed, result.retried, result.failed) == (1, 0, 1)
     assert _status(db_session, bad) == EventStatus.failed
     assert _status(db_session, good) == EventStatus.processed
     # the failed event must not be counted
@@ -176,7 +179,7 @@ def test_cli_processes_events(app, db_session, make_event):
     result = app.test_cli_runner().invoke(args=["process-events", "--batch-size", "1"])
 
     assert result.exit_code == 0, result.output
-    assert "processed=2 failed=0" in result.output
+    assert "processed=2 retried=0 failed=0" in result.output
     assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 2}
 
 
@@ -185,5 +188,5 @@ def test_end_to_end_ingest_then_process(app, client, db_session, valid_event):
 
     result = app.test_cli_runner().invoke(args=["process-events"])
 
-    assert "processed=1 failed=0" in result.output
+    assert "processed=1 retried=0 failed=0" in result.output
     assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 1}

@@ -52,7 +52,7 @@ def test_list_events_newest_first_with_full_representation(client, add_events):
     item = response.get_json()["items"][0]
     assert set(item) == {
         "id", "event_type", "source", "user_id", "session_id", "payload", "occurred_at",
-        "received_at", "status",
+        "received_at", "status", "attempts", "last_error", "next_retry_at",
     }
     assert item["status"] == "pending"
     assert item["payload"] == {"i": 2}
