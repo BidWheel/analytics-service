@@ -15,6 +15,11 @@ def create_app() -> Flask:
     setup_logging(settings.log_level)
 
     app = Flask(settings.app_name)
+    app.config["MAX_CONTENT_LENGTH"] = settings.max_request_bytes  # larger bodies -> 413
+    if not settings.api_key_list:
+        logging.getLogger(__name__).warning(
+            "API_KEYS is not set: all /events and /reports requests will be rejected"
+        )
     register_error_handlers(app)
     app.register_blueprint(health.bp)
     app.register_blueprint(events.bp)

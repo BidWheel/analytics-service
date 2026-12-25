@@ -9,6 +9,10 @@ import os
 TEST_DB_NAME = os.environ.get("TEST_POSTGRES_DB", "analytics_test")
 # Must happen before app modules are imported: the engine is built at import time.
 os.environ["POSTGRES_DB"] = TEST_DB_NAME
+TEST_API_KEY = "test-api-key"
+os.environ["API_KEYS"] = f"{TEST_API_KEY},rotated-test-key"
+os.environ["MAX_PAYLOAD_BYTES"] = "1000"
+os.environ["MAX_REQUEST_BYTES"] = "5000"
 
 import pytest  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
@@ -65,6 +69,15 @@ def app():
 
 @pytest.fixture
 def client(app):
+    """Authenticated client (sends a valid API key with every request)."""
+    client = app.test_client()
+    client.environ_base["HTTP_X_API_KEY"] = TEST_API_KEY
+    return client
+
+
+@pytest.fixture
+def anon_client(app):
+    """Client without credentials."""
     return app.test_client()
 
 

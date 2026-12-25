@@ -10,10 +10,17 @@ logger = logging.getLogger(__name__)
 class AppError(Exception):
     status_code = 400
     code = "app_error"
+    headers: dict[str, str] = {}
 
     def __init__(self, message: str):
         super().__init__(message)
         self.message = message
+
+
+class UnauthorizedError(AppError):
+    status_code = 401
+    code = "unauthorized"
+    headers = {"WWW-Authenticate": "ApiKey"}
 
 
 class NotFoundError(AppError):
@@ -26,18 +33,18 @@ class EventProcessingError(AppError):
     code = "event_processing_error"
 
 
-def _response(code: str, message: str, status: int, details=None):
+def _response(code: str, message: str, status: int, details=None, headers=None):
     error = {"code": code, "message": message}
     if details is not None:
         error["details"] = details
-    return jsonify(error=error), status
+    return jsonify(error=error), status, headers or {}
 
 
 def register_error_handlers(app: Flask) -> None:
     @app.errorhandler(AppError)
     def handle_app_error(exc: AppError):
         logger.warning("%s: %s", exc.code, exc.message)
-        return _response(exc.code, exc.message, exc.status_code)
+        return _response(exc.code, exc.message, exc.status_code, headers=exc.headers)
 
     @app.errorhandler(ValidationError)
     def handle_validation(exc: ValidationError):

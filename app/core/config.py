@@ -17,6 +17,17 @@ class Settings(BaseSettings):
     postgres_password: str = "postgres"
     postgres_db: str = "analytics_db"
 
+    # Comma-separated list of accepted API keys (several allow key rotation).
+    # When empty, every protected endpoint rejects requests (fail closed).
+    api_keys: str = ""
+    # Limits: whole request body and the serialized JSON `payload` of an event, in bytes.
+    max_request_bytes: int = 1024 * 1024
+    max_payload_bytes: int = 64 * 1024
+
+    @property
+    def api_key_list(self) -> list[str]:
+        return [key.strip() for key in self.api_keys.split(",") if key.strip()]
+
     @computed_field
     @property
     def database_url(self) -> str:

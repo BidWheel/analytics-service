@@ -1,21 +1,44 @@
+import json
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+
+from app.core.config import get_settings
+from app.models import EventStatus
+
+MAX_FIELD_LENGTH = 100  # matches the String(100) columns
 
 
 class EventCreate(BaseModel):
-    event_type: str = Field(max_length=100)
-    source: str = Field(max_length=100)
-    user_id: str | None = None
-    session_id: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: str = Field(min_length=1, max_length=MAX_FIELD_LENGTH)
+    source: str = Field(min_length=1, max_length=MAX_FIELD_LENGTH)
+    user_id: str | None = Field(default=None, min_length=1, max_length=MAX_FIELD_LENGTH)
+    session_id: str | None = Field(default=None, min_length=1, max_length=MAX_FIELD_LENGTH)
     payload: dict = Field(default_factory=dict)
-    occurred_at: datetime
+    occurred_at: AwareDatetime  # naive datetimes are rejected: the timezone must be explicit
+
+    @field_validator("payload")
+    @classmethod
+    def limit_payload_size(cls, value: dict) -> dict:
+        limit = get_settings().max_payload_bytes
+        size = len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+        if size > limit:
+            raise ValueError(f"payload is too large: {size} bytes (maximum is {limit})")
+        return value
 
 
-class EventRead(EventCreate):
+class EventRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    event_type: str
+    source: str
+    user_id: str | None
+    session_id: str | None
+    payload: dict
+    occurred_at: datetime
     received_at: datetime
-    status: str
+    status: EventStatus

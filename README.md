@@ -9,7 +9,7 @@ Collects, stores and processes platform events for business analytics and report
 app/
   __init__.py        Flask app factory (create_app)
   api/               routes (health, events)
-  core/              config, logging, error handling
+  core/              config, logging, error handling, API-key auth
   db/                engine/session, declarative base
   models/            ORM models (events, daily_event_stats)
   schemas/           Pydantic schemas
@@ -30,6 +30,29 @@ flask --app wsgi run --debug --port 8000
 Health: `GET /health` · Ingest: `POST /events` · Read: `GET /events`, `GET /events/<id>` ·
 Report: `GET /reports/daily`
 
+## Authentication
+`/events` and `/reports` require an API key in the `X-API-Key` header (`/health` is public).
+Keys are configured with `API_KEYS` (comma-separated, so keys can be rotated without downtime).
+A missing/invalid key gives `401` (`unauthorized`) in the common error format. If `API_KEYS` is
+empty, every protected request is rejected (fail closed). Generate a key with
+`python -c "import secrets; print(secrets.token_urlsafe(32))"` and always use HTTPS in production.
+
+## Event validation
+`POST /events` body (unknown fields are rejected with `422`):
+
+| field | rules |
+|---|---|
+| `event_type`, `source` | required, 1-100 chars |
+| `user_id`, `session_id` | optional, 1-100 chars |
+| `payload` | optional JSON object, at most `MAX_PAYLOAD_BYTES` (default 65536) when serialized as UTF-8 |
+| `occurred_at` | required ISO datetime **with timezone** (`Z` or `+02:00`); naive values give `422` |
+
+The whole request body is limited to `MAX_REQUEST_BYTES` (default 1 MiB), larger requests get `413`.
+```bash
+curl -X POST localhost:8000/events -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"event_type": "click", "source": "web", "occurred_at": "2026-12-25T10:00:00Z"}'
+```
+
 ## Reading data
 All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)
 and return `{"items": [...], "pagination": {"page", "page_size", "total", "pages"}}`.
@@ -47,8 +70,8 @@ Optional: `date_from`, `date_to` (inclusive, `YYYY-MM-DD`, UTC days), `event_typ
 also contains `totals` (`count` and `by_event_type`) for the whole period, not just the page.
 Only processed events are counted, so run the worker first.
 ```bash
-curl "localhost:8000/events?event_type=click&status=processed&page=2&page_size=20"
-curl "localhost:8000/reports/daily?date_from=2026-12-01&date_to=2026-12-31"
+curl -H "X-API-Key: $API_KEY" "localhost:8000/events?event_type=click&status=processed&page=2&page_size=20"
+curl -H "X-API-Key: $API_KEY" "localhost:8000/reports/daily?date_from=2026-12-01&date_to=2026-12-31"
 ```
 
 ## Event processing
