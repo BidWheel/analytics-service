@@ -28,6 +28,13 @@ flask --app wsgi run --debug --port 8000
 ```
 Health: `GET /health` · Ingest: `POST /events`
 
+## Linting
+```bash
+pip install -r requirements-dev.txt
+flake8
+```
+Config is in `.flake8` (max line length 100, migrations excluded).
+
 ## Docker
 ```bash
 cp .env.example .env
