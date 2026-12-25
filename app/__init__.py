@@ -1,0 +1,28 @@
+import logging
+
+from flask import Flask
+
+from app.api import events, health
+from app.core.config import get_settings
+from app.core.errors import register_error_handlers
+from app.core.logging import setup_logging
+from app.db.session import SessionLocal
+
+
+def create_app() -> Flask:
+    settings = get_settings()
+    setup_logging(settings.log_level)
+
+    app = Flask(settings.app_name)
+    register_error_handlers(app)
+    app.register_blueprint(health.bp)
+    app.register_blueprint(events.bp)
+
+    @app.teardown_appcontext
+    def remove_session(exc=None):
+        SessionLocal.remove()
+
+    logging.getLogger(__name__).info(
+        "%s started (env=%s)", settings.app_name, settings.environment
+    )
+    return app

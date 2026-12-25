@@ -1,0 +1,45 @@
+# analytics-service
+
+Collects, stores and processes platform events for business analytics and reporting.
+
+**Stack:** Python 3.11, Flask, SQLAlchemy 2, Pydantic, Alembic, PostgreSQL (`analytics_db`).
+
+## Structure
+```
+app/
+  __init__.py        Flask app factory (create_app)
+  api/               routes (health, events)
+  core/              config, logging, error handling
+  db/                engine/session, declarative base
+  models/            ORM models (events, daily_event_stats)
+  schemas/           Pydantic schemas
+  services/          event processing structure (no business logic yet)
+alembic/             migrations
+wsgi.py              WSGI entrypoint
+```
+
+## Setup
+```bash
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env
+alembic upgrade head
+flask --app wsgi run --debug --port 8000
+```
+Health: `GET /health` · Ingest: `POST /events`
+
+## Docker
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+## Migrations
+```bash
+alembic revision --autogenerate -m "message"
+alembic upgrade head
+```
+
+## Notes
+The initial schema is a draft; it must be confirmed with the Data Analyst
+(event types, required payload fields, retention, aggregations).
