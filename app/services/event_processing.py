@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from app.core.errors import ConflictError
 from app.models import DailyEventStat, Event, EventStatus
 from app.schemas.event import EventCreate
 
@@ -32,13 +33,44 @@ def register_processor(event_type: str, processor: EventProcessor) -> None:
     _processors[event_type] = processor
 
 
-def ingest_event(db: Session, data: EventCreate) -> Event:
-    """Store a raw event with status=pending; processing happens separately."""
-    event = Event(**data.model_dump())
-    db.add(event)
+_CONTENT_FIELDS = ("event_type", "source", "user_id", "session_id", "payload", "occurred_at")
+
+
+def ingest_event(db: Session, data: EventCreate) -> tuple[Event, bool]:
+    """Store a raw event with status=pending; processing happens separately.
+
+    Returns ``(event, created)``. Ingestion is idempotent when the client supplies ``event_id``:
+    the insert is ``ON CONFLICT DO NOTHING`` on the primary key, so a retry (even a concurrent
+    one) never creates a duplicate and returns the stored event with ``created=False``.
+    Reusing an ``event_id`` with different content raises ``ConflictError``.
+    """
+    values = data.model_dump(exclude={"event_id"})
+    if data.event_id is None:
+        event = Event(**values)
+        db.add(event)
+        db.commit()
+        logger.info("Event stored id=%s type=%s", event.id, event.event_type)
+        return event, True
+
+    stmt = (
+        insert(Event)
+        .values(id=data.event_id, **values)
+        .on_conflict_do_nothing(index_elements=[Event.id])
+        .returning(Event.id)
+    )
+    inserted = db.execute(stmt).scalar_one_or_none() is not None
     db.commit()
-    logger.info("Event stored id=%s type=%s", event.id, event.event_type)
-    return event
+    event = db.get(Event, data.event_id)
+    if inserted:
+        logger.info("Event stored id=%s type=%s", event.id, event.event_type)
+        return event, True
+
+    if any(getattr(event, f) != values[f] for f in _CONTENT_FIELDS):
+        raise ConflictError(
+            f"Event {data.event_id} already exists with different content"
+        )
+    logger.info("Duplicate event ignored id=%s", event.id)
+    return event, False
 
 
 @dataclass

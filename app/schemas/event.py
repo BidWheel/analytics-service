@@ -13,6 +13,8 @@ MAX_FIELD_LENGTH = 100  # matches the String(100) columns
 class EventCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # Client-supplied idempotency key: re-sending the same event_id never creates a duplicate.
+    event_id: uuid.UUID | None = None
     event_type: str = Field(min_length=1, max_length=MAX_FIELD_LENGTH)
     source: str = Field(min_length=1, max_length=MAX_FIELD_LENGTH)
     user_id: str | None = Field(default=None, min_length=1, max_length=MAX_FIELD_LENGTH)

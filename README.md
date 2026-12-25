@@ -42,6 +42,7 @@ empty, every protected request is rejected (fail closed). Generate a key with
 
 | field | rules |
 |---|---|
+| `event_id` | optional UUID, the idempotency key (see below) |
 | `event_type`, `source` | required, 1-100 chars |
 | `user_id`, `session_id` | optional, 1-100 chars |
 | `payload` | optional JSON object, at most `MAX_PAYLOAD_BYTES` (default 65536) when serialized as UTF-8 |
@@ -52,6 +53,16 @@ The whole request body is limited to `MAX_REQUEST_BYTES` (default 1 MiB), larger
 curl -X POST localhost:8000/events -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
   -d '{"event_type": "click", "source": "web", "occurred_at": "2026-12-25T10:00:00Z"}'
 ```
+
+### Idempotent ingestion
+Send a client-generated `event_id` (UUID) to make retries safe: it becomes the event `id`, and
+the insert is `ON CONFLICT DO NOTHING`, so a retry (even a concurrent one) never creates a
+duplicate or double-counts in reports.
+- first request: `201` with the stored event;
+- retry with the same `event_id` and the same content: `200` with the already stored event;
+- same `event_id` but different content: `409` (`conflict`), nothing is changed.
+
+Without `event_id` the server generates the id and every request creates a new event.
 
 ## Reading data
 All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)

@@ -21,8 +21,9 @@ def create_event():
     if not isinstance(body, dict):
         raise AppError("Request body must be a JSON object")
     data = EventCreate.model_validate(body)  # ValidationError -> 422 handler
-    event = ingest_event(get_db(), data)
-    return jsonify(EventRead.model_validate(event).model_dump(mode="json")), 201
+    event, created = ingest_event(get_db(), data)
+    # 201 for a new event, 200 when an idempotent retry hit an already stored event
+    return jsonify(EventRead.model_validate(event).model_dump(mode="json")), 201 if created else 200
 
 
 @bp.get("")

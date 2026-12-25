@@ -28,6 +28,11 @@ class NotFoundError(AppError):
     code = "not_found"
 
 
+class ConflictError(AppError):
+    status_code = 409
+    code = "conflict"
+
+
 class EventProcessingError(AppError):
     status_code = 422
     code = "event_processing_error"
