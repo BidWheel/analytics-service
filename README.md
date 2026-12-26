@@ -211,8 +211,10 @@ processed event and batch (so neither a long run over a big queue nor one slow b
 mistaken for a hang), and
 `flask --app wsgi worker-health` exits `1` if it is missing or older than
 `WORKER_HEARTBEAT_MAX_AGE` seconds (default 60; `--max-age` overrides it for a manual run).
-The check lives in one place, `worker_health.py` (standard library only). The compose healthcheck
-runs it directly (`python worker_health.py`) instead of `flask worker-health`, because every 30 s
+The check lives in one place, `app/worker_health.py` (standard library only), which the CLI
+imports as `app.worker_health`. The compose healthcheck runs it by file path
+(`python app/worker_health.py`, not `python -m app.worker_health`, which would import the `app`
+package and Flask first) instead of `flask worker-health`, because every 30 s
 the latter would start a full Flask process and import the whole app. Both use the same code and
 the same threshold, so they cannot drift apart: to change the limit, set
 `WORKER_HEARTBEAT_MAX_AGE` (it is read from `.env`).

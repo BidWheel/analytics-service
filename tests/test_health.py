@@ -110,7 +110,7 @@ def test_worker_health_threshold_comes_from_env(app, heartbeat, monkeypatch):
     (120, "300", 0),    # same file, other threshold from the env
 ])
 def test_standalone_script_and_cli_agree(app, tmp_path, age, max_age, expected, monkeypatch):
-    """The compose healthcheck (python worker_health.py) and the CLI share code and threshold."""
+    """The compose healthcheck (python app/worker_health.py) and the CLI share code and limit."""
     import subprocess
     import sys
     from pathlib import Path
@@ -121,7 +121,7 @@ def test_standalone_script_and_cli_agree(app, tmp_path, age, max_age, expected, 
     monkeypatch.setattr(get_settings(), "worker_heartbeat_file", str(path))
     monkeypatch.setenv("WORKER_HEARTBEAT_MAX_AGE", max_age)
     env = {**os.environ, "WORKER_HEARTBEAT_FILE": str(path), "WORKER_HEARTBEAT_MAX_AGE": max_age}
-    script = Path(__file__).resolve().parent.parent / "worker_health.py"
+    script = Path(__file__).resolve().parent.parent / "app" / "worker_health.py"
 
     script_exit = subprocess.run([sys.executable, str(script)], env=env).returncode
     cli_exit = _worker_health(app).exit_code

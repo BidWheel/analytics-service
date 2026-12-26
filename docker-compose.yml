@@ -52,9 +52,10 @@ services:
       - /tmp
     healthcheck:
       # The loop touches a heartbeat file every iteration and every second while idle.
-      # worker_health.py is stdlib-only (no Flask import, so it is cheap) and is the same code
-      # `flask worker-health` runs; the threshold is WORKER_HEARTBEAT_MAX_AGE (default 60 s).
-      test: ["CMD", "python", "worker_health.py"]
+      # app/worker_health.py is stdlib-only and is run by file path (not `-m app...`, which would
+      # import the app package and Flask), so it is cheap. It is the same code `flask
+      # worker-health` runs; the threshold is WORKER_HEARTBEAT_MAX_AGE (default 60 s).
+      test: ["CMD", "python", "app/worker_health.py"]
       interval: 30s
       timeout: 10s
       start_period: 15s

@@ -9,7 +9,7 @@ from pathlib import Path
 import click
 from flask import Flask
 
-import worker_health as heartbeat_check
+from app import worker_health as heartbeat_check
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.event_processing import process_pending_events, requeue_failed_events
@@ -124,7 +124,7 @@ def register_cli(app: Flask) -> None:
         The heartbeat is written on every loop iteration (and after every processed batch),
         including failed ones, so this checks
         that the loop is not stuck or dead, not that the database is reachable.
-        The check itself lives in ``worker_health.py``, shared with the compose healthcheck.
+        The check itself lives in ``app/worker_health.py``, shared with the compose healthcheck.
         """
         if max_age is None:
             max_age = heartbeat_check.default_max_age()

@@ -1,7 +1,11 @@
 """Worker heartbeat check: the single place with the logic and the threshold.
 
 Standard library only (no Flask/SQLAlchemy/Pydantic import), so running it is cheap. It is used
-by the compose healthcheck (``python worker_health.py``) and by ``flask --app wsgi worker-health``.
+by the compose healthcheck (``python app/worker_health.py``) and by ``flask --app wsgi
+worker-health`` (``from app import worker_health``).
+
+Run it by file path, not as ``python -m app.worker_health``: the module form would first import
+the ``app`` package (and with it Flask), which is exactly what the healthcheck avoids.
 
 Configuration (environment):
     WORKER_HEARTBEAT_FILE      heartbeat file touched by ``process-events --watch``
