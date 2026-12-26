@@ -208,15 +208,20 @@ def _process_one(db: Session, event: Event) -> str:
     return "processed"
 
 
-def _record_failure(event: Event, exc: BaseException, now: datetime) -> str:
+def _record_failure(
+    event: Event, exc: BaseException, now: datetime, batch_error: bool = False
+) -> str:
     """Account for a failed attempt: count it and either schedule a retry or give up.
+
+    An error of the whole batch (``batch_error=True``) says nothing about this particular event,
+    so it is never treated as permanent: the event is retried until attempts are exhausted.
 
     Returns ``"retried"`` or ``"failed"``.
     """
     event.attempts += 1
     event.last_attempt_at = now
     event.last_error = _format_error(exc)
-    permanent = isinstance(exc, PERMANENT_ERRORS)
+    permanent = not batch_error and isinstance(exc, PERMANENT_ERRORS)
     if permanent or event.attempts >= get_settings().event_max_attempts:
         event.status = EventStatus.failed
         event.next_retry_at = None
@@ -240,8 +245,9 @@ def _record_batch_failure(
 
     Without this the events would stay ``pending`` with no attempt counted and be picked up
     again at once, forever. Here every event of the batch is charged one attempt in a new
-    transaction, so it is retried with backoff and finally marked ``failed``. Rows that another
-    worker holds are skipped.
+    transaction, so it is retried with backoff and finally marked ``failed``. The error is never
+    classified as permanent (even ``IntegrityError``/``DataError``): it comes from the batch
+    write, not from the events. Rows that another worker holds are skipped.
     """
     now = datetime.now(timezone.utc)
     events = db.scalars(
@@ -252,7 +258,7 @@ def _record_batch_failure(
     ).all()
     result = ProcessingResult()
     for event in events:
-        outcome = _record_failure(event, exc, now)
+        outcome = _record_failure(event, exc, now, batch_error=True)
         setattr(result, outcome, getattr(result, outcome) + 1)
     db.commit()
     return result

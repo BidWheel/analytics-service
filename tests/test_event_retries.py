@@ -473,3 +473,29 @@ def test_persistent_stats_failure_ends_in_failed_after_max_attempts(
     assert event.next_retry_at is None
     assert process_pending_events(db_session).total == 0
     assert len(broken_stats) == MAX_ATTEMPTS  # bounded, not an endless loop
+
+
+@pytest.mark.parametrize("error", [
+    IntegrityError("stmt", {}, Exception("stats constraint")),
+    DataError("stmt", {}, Exception("stats count overflow")),
+])
+def test_batch_level_permanent_error_does_not_fail_healthy_events(
+    db_session, make_event, monkeypatch, error
+):
+    """IntegrityError/DataError from the batch write says nothing about the events themselves."""
+    ids = [make_event(), make_event(), make_event()]
+
+    def boom(db, counts):
+        raise error
+
+    monkeypatch.setattr(event_processing, "flush_daily_stats", boom)
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.retried, result.failed) == (0, 3, 0)
+    for event_id in ids:
+        event = _get(db_session, event_id)
+        assert event.status == EventStatus.pending
+        assert event.attempts == 1
+        assert event.next_retry_at is not None
+        assert event.last_error.startswith(type(error).__name__)

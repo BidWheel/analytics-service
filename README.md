@@ -123,7 +123,9 @@ workers wait for each other briefly instead of deadlocking, and a batch touches 
 If writing a batch fails (statistics upsert or commit), the whole batch is rolled back so that
 statuses and counters never disagree. Each event of that batch is then charged one attempt in a
 new transaction (`attempts`, `last_error`, backoff), exactly like any other failed attempt, so a
-persistent failure ends in `failed` after `EVENT_MAX_ATTEMPTS` instead of looping forever. Every
+persistent failure ends in `failed` after `EVENT_MAX_ATTEMPTS` instead of looping forever. A batch
+error is never treated as permanent (even `IntegrityError`/`DataError`), because it says nothing
+about the events themselves: healthy events are retried, never failed at once. Every
 rollback is logged (`Batch rolled back (N events, failure #K in this run)`).
 
 ### Retries and error accounting
