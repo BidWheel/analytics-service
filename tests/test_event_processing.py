@@ -172,6 +172,54 @@ def test_failure_after_partial_work_is_rolled_back(db_session, make_event):
     assert _stats(db_session) == {}
 
 
+def test_batch_stats_are_one_upsert_per_key_in_sorted_order(db_session, make_event, monkeypatch):
+    calls = []
+    original = event_processing.increment_daily_stat
+
+    def spy(db, day, event_type, amount=1):
+        calls.append((day, event_type, amount))
+        return original(db, day, event_type, amount)
+
+    monkeypatch.setattr(event_processing, "increment_daily_stat", spy)
+    for i, event_type in enumerate(["zeta", "alpha", "zeta", "alpha", "zeta"]):
+        make_event(event_type, offset=i)
+
+    process_pending_events(db_session)
+
+    assert calls == [
+        (date(2026, 12, 25), "alpha", 2),
+        (date(2026, 12, 25), "zeta", 3),
+    ]
+    assert _stats(db_session) == {
+        (date(2026, 12, 25), "alpha"): 2,
+        (date(2026, 12, 25), "zeta"): 3,
+    }
+
+
+def test_concurrent_workers_do_not_deadlock_or_lose_counts(database, make_event):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy.orm import Session
+
+    types = ["a", "b", "c", "d"]
+    per_type = 25
+    for i in range(per_type):
+        for j, event_type in enumerate(types):
+            make_event(event_type, offset=i * len(types) + j)
+
+    def worker(_):
+        with Session(bind=database) as session:
+            return process_pending_events(session, batch_size=10).processed
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        processed = list(pool.map(worker, range(4)))
+
+    with Session(bind=database) as session:
+        stats = _stats(session)
+    assert sum(processed) == per_type * len(types)
+    assert stats == {(date(2026, 12, 25), t): per_type for t in types}
+
+
 def test_cli_processes_events(app, db_session, make_event):
     make_event()
     make_event()

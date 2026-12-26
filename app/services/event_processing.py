@@ -151,33 +151,46 @@ def event_day(event: Event) -> date:
     return event.occurred_at.astimezone(timezone.utc).date()
 
 
-def increment_daily_stat(db: Session, day: date, event_type: str) -> None:
+def increment_daily_stat(db: Session, day: date, event_type: str, amount: int = 1) -> None:
     """Atomic upsert: safe with several workers running concurrently."""
-    stmt = insert(DailyEventStat).values(day=day, event_type=event_type, count=1)
+    stmt = insert(DailyEventStat).values(day=day, event_type=event_type, count=amount)
     stmt = stmt.on_conflict_do_update(
         index_elements=[DailyEventStat.day, DailyEventStat.event_type],
-        set_={"count": DailyEventStat.count + 1},
+        set_={"count": DailyEventStat.count + amount},
     )
     db.execute(stmt)
 
 
-def process_event(db: Session, event: Event) -> None:
-    """Process a single event: custom processor (if any), then daily aggregation.
+def flush_daily_stats(db: Session, counts: dict[tuple[date, str], int]) -> None:
+    """Apply aggregated increments: one upsert per ``(day, event_type)`` key.
 
-    Does not commit and does not change the event status; the caller owns the transaction.
+    Keys are written in sorted order. Every worker takes the row locks in the same order, so
+    concurrent batches wait for each other instead of deadlocking, and a batch touches each
+    row once however many of its events fall into that bucket.
+    """
+    for (day, event_type), amount in sorted(counts.items()):
+        increment_daily_stat(db, day, event_type, amount)
+
+
+def process_event(db: Session, event: Event) -> None:
+    """Run the custom processor for the event (if any).
+
+    Does not commit, does not change the event status and does not touch the daily statistics:
+    the worker aggregates those per batch (see ``flush_daily_stats``). The caller owns the
+    transaction.
     """
     processor = _processors.get(event.event_type)
     if processor is None:
         logger.debug("No processor registered for %s", event.event_type)
     else:
         processor.process(db, event)
-    increment_daily_stat(db, event_day(event), event.event_type)
 
 
 def _process_one(db: Session, event: Event) -> str:
     """Process an event atomically (savepoint) and record the outcome.
 
-    Returns ``"processed"``, ``"retried"`` (retry scheduled) or ``"failed"`` (gave up).
+    Returns ``"processed"``, ``"retried"`` (retry scheduled) or ``"failed"`` (gave up). The
+    caller adds a ``"processed"`` event to the daily statistics.
     """
     now = datetime.now(timezone.utc)
     try:
@@ -221,6 +234,10 @@ def process_pending_events(
     without handling the same event twice. Every batch is committed as a unit; a failing
     event does not affect the others. Events waiting for a retry (``next_retry_at`` in the
     future) are skipped until due.
+
+    The daily statistics of a batch are aggregated in memory and written once per
+    ``(day, event_type)`` in sorted order, which avoids lock waits and deadlocks between
+    concurrent workers.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
@@ -239,10 +256,20 @@ def process_pending_events(
         ).all()
         if not events:
             break
-        for event in events:
-            outcome = _process_one(db, event)
-            setattr(result, outcome, getattr(result, outcome) + 1)
-        db.commit()
+        counts: dict[tuple[date, str], int] = {}
+        try:
+            for event in events:
+                outcome = _process_one(db, event)
+                setattr(result, outcome, getattr(result, outcome) + 1)
+                if outcome == "processed":
+                    key = (event_day(event), event.event_type)
+                    counts[key] = counts.get(key, 0) + 1
+            flush_daily_stats(db, counts)
+            db.commit()
+        except Exception:
+            # Statuses and stats are committed together or not at all.
+            db.rollback()
+            raise
     if result.total:
         logger.info(
             "Processed events: ok=%d retry_scheduled=%d failed=%d",

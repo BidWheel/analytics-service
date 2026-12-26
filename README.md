@@ -95,6 +95,11 @@ runs the processor registered for the event type (if any), increments
 `daily_event_stats` (bucketed by UTC day of `occurred_at`) and sets the status to `processed`.
 Rows are claimed with `FOR UPDATE SKIP LOCKED`, so several workers can run in parallel.
 
+Stats are aggregated per batch: the worker counts the processed events of a batch in memory and
+writes one upsert per `(day, event_type)` key, in sorted key order, in the same transaction as the
+status updates. Every worker locks the `daily_event_stats` rows in the same order, so concurrent
+workers wait for each other briefly instead of deadlocking, and a batch touches each row once.
+
 ### Retries and error accounting
 Every attempt is recorded on the event: `attempts`, `last_error` (`ExcType: message`, truncated
 to 2000 chars), `last_attempt_at` and `next_retry_at`.
