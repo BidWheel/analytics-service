@@ -221,6 +221,15 @@ In compose `/tmp` of the worker is a `tmpfs`, so the heartbeat file is wiped on 
 restart and a stale file from a previous run cannot make a worker that fails at startup look
 healthy. If you change `WORKER_HEARTBEAT_FILE`, keep it on a tmpfs path too.
 
+**Graceful stop.** `SIGTERM`/`SIGINT` (e.g. `docker stop`) make the `--watch` worker stop promptly
+even in the middle of a long run over a big queue: the stop flag is checked before every batch and
+before every event. The event being processed is finished, the work already done in the current
+batch is committed, and the worker exits. Events that were not started stay `pending` and are not
+charged an attempt, so the next worker picks them up. An event whose processor itself takes longer
+than Docker's stop grace period (10 s by default) is still killed; raise `stop_grace_period` for
+the `worker` service if you have such processors. The idle wait between polls is interrupted by the
+signal as well.
+
 `api` and `worker` have `restart: unless-stopped` in `docker-compose.yml`, so a crashed process
 (or a container that exited) is started again. Docker Compose only *reports* the `unhealthy`
 status; it does **not** restart a container that is running but unhealthy. So the worker has a

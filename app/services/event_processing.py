@@ -349,12 +349,23 @@ def _notify(callback: Callable[[], None] | None, name: str) -> None:
         logger.warning("%s callback failed", name, exc_info=True)
 
 
+def _stop_requested(should_stop: Callable[[], bool] | None) -> bool:
+    if should_stop is None:
+        return False
+    try:
+        return bool(should_stop())
+    except Exception:
+        logger.warning("should_stop callback failed", exc_info=True)
+        return False
+
+
 def process_pending_events(
     db: Session,
     batch_size: int = 100,
     max_events: int | None = None,
     on_batch: Callable[[], None] | None = None,
     on_event: Callable[[], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> ProcessingResult:
     """Process pending events, oldest first, until none are left (or ``max_events`` is hit).
 
@@ -375,12 +386,19 @@ def process_pending_events(
     (e.g. a worker heartbeat) during a long run. ``on_event`` is called after every single event,
     so progress is visible even inside one slow batch (e.g. a slow custom processor). Errors of
     both callbacks are logged and never interrupt the processing.
+
+    ``should_stop`` is polled before every batch and before every event (a graceful shutdown,
+    e.g. on SIGTERM). When it returns true the event being processed is finished, the work done
+    so far in the current batch is committed, and the run ends; events not started yet stay
+    untouched (``pending`` and not charged an attempt). If it raises, it counts as "do not stop".
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
     result = ProcessingResult()
     batch_failures = 0
     while max_events is None or result.total < max_events:
+        if _stop_requested(should_stop):
+            break
         limit = batch_size if max_events is None else min(batch_size, max_events - result.total)
         candidates = db.scalars(
             select(Event)
@@ -393,8 +411,12 @@ def process_pending_events(
         event_ids: list[UUID] = []  # events claimed (charged an attempt) in this batch
         counts: dict[tuple[date, str], int] = {}
         batch = ProcessingResult()
+        stopping = False
         try:
             for event in candidates:
+                if _stop_requested(should_stop):
+                    stopping = True
+                    break
                 if event.attempts >= get_settings().event_max_attempts:
                     # Its last attempt never finished: the worker was lost. Do not run it again.
                     if _abandon_event(db, event):
@@ -426,6 +448,8 @@ def process_pending_events(
         result.retried += batch.retried
         result.failed += batch.failed
         _notify(on_batch, "on_batch")
+        if stopping:
+            break
         if not event_ids and not batch.failed:
             break  # everything was taken by other workers: nothing more to do for now
     if result.total:

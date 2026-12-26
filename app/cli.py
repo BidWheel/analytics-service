@@ -17,12 +17,16 @@ from app.watchdog import Watchdog
 logger = logging.getLogger(__name__)
 
 
-def _run_once(batch_size: int, limit: int | None, on_batch=None):
-    """Run one pass; ``on_batch`` is the progress callback (after every event and batch)."""
+def _run_once(batch_size: int, limit: int | None, on_batch=None, should_stop=None):
+    """Run one pass; ``on_batch`` is the progress callback (after every event and batch).
+
+    ``should_stop`` lets a shutdown signal end the pass between events, not drain the queue.
+    """
     db = SessionLocal()
     try:
         return process_pending_events(
-            db, batch_size=batch_size, max_events=limit, on_batch=on_batch, on_event=on_batch
+            db, batch_size=batch_size, max_events=limit, on_batch=on_batch, on_event=on_batch,
+            should_stop=should_stop,
         )
     except Exception:
         db.rollback()
@@ -80,11 +84,11 @@ def register_cli(app: Flask) -> None:
                 try:
                     # Beat after every event and batch: a long run or one slow batch can outlast
                     # --max-age and the watchdog timeout.
-                    result = _run_once(batch_size, limit, on_batch=beat)
+                    result = _run_once(batch_size, limit, on_batch=beat, should_stop=stop.is_set)
                 except Exception:
                     logger.exception("Event worker iteration failed")
                 else:
-                    if result.total:
+                    if result.total and not stop.is_set():
                         continue  # there may be more work: poll again immediately
                 stop.wait(interval)
         finally:

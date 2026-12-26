@@ -297,6 +297,77 @@ def test_on_event_failure_does_not_stop_processing(db_session, make_event):
     assert all(_status(db_session, i) == EventStatus.processed for i in ids)
 
 
+def test_should_stop_ends_the_run_between_events_and_commits_the_done_ones(
+    db_session, make_event
+):
+    ids = [make_event(offset=i) for i in range(5)]
+    done = []
+
+    # the stop request arrives while the 2nd event of the single batch is being processed
+    result = process_pending_events(
+        db_session, batch_size=5, on_event=lambda: done.append(1),
+        should_stop=lambda: len(done) >= 2,
+    )
+
+    assert (result.processed, result.retried, result.failed) == (2, 0, 0)
+    assert [_status(db_session, i) for i in ids] == (
+        [EventStatus.processed] * 2 + [EventStatus.pending] * 3
+    )
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 2}
+    # events that were not started are untouched: no attempt charged, no lease
+    untouched = db_session.get(Event, ids[-1])
+    assert (untouched.attempts, untouched.next_retry_at) == (0, None)
+
+    # a later run (the restarted worker) finishes the rest
+    assert process_pending_events(db_session).processed == 3
+    assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 5}
+
+
+def test_should_stop_is_checked_before_every_batch(db_session, make_event):
+    ids = [make_event(offset=i) for i in range(6)]
+    batches = []
+
+    result = process_pending_events(
+        db_session, batch_size=2, on_batch=lambda: batches.append(1),
+        should_stop=lambda: len(batches) >= 1,
+    )
+
+    assert result.processed == 2  # one full batch, then the run ends
+    assert [_status(db_session, i) for i in ids].count(EventStatus.pending) == 4
+
+
+def test_should_stop_already_set_processes_nothing(db_session, make_event):
+    event_id = make_event()
+
+    result = process_pending_events(db_session, should_stop=lambda: True)
+
+    assert result.total == 0
+    assert _status(db_session, event_id) == EventStatus.pending
+
+
+def test_should_stop_failure_does_not_stop_processing(db_session, make_event):
+    ids = [make_event(offset=i) for i in range(3)]
+
+    def broken():
+        raise RuntimeError("flag unavailable")
+
+    result = process_pending_events(db_session, batch_size=3, should_stop=broken)
+
+    assert result.processed == 3
+    assert all(_status(db_session, i) == EventStatus.processed for i in ids)
+
+
+def test_worker_run_passes_the_stop_flag_to_processing(db_session, make_event):
+    from app import cli
+
+    for i in range(4):
+        make_event(offset=i)
+
+    result = cli._run_once(2, None, should_stop=lambda: True)
+
+    assert result.total == 0
+
+
 def test_worker_run_updates_heartbeat_after_every_event_and_batch(
     db_session, make_event, monkeypatch
 ):
