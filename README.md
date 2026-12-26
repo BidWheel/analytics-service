@@ -198,6 +198,10 @@ The `worker` service has a healthcheck too: the `--watch` loop touches a heartbe
 (`WORKER_HEARTBEAT_FILE`, default `/tmp/worker-heartbeat`) on every iteration and after every
 processed batch (so a long run over a big queue is not mistaken for a hang), and
 `flask --app wsgi worker-health --max-age 60` exits `1` if it is missing or older than that.
+The compose healthcheck does not call that command: every 30 s it would start a full Flask
+process and import the whole app. It runs an equivalent bare `python -c` one-liner that only
+`stat`s the heartbeat file (honouring `WORKER_HEARTBEAT_FILE`; the 60 s limit is hard-coded there,
+keep it in sync with `--max-age` if you change it).
 It detects a hung or dead loop, not a database outage (failing iterations still count).
 In compose `/tmp` of the worker is a `tmpfs`, so the heartbeat file is wiped on every container
 restart and a stale file from a previous run cannot make a worker that fails at startup look
