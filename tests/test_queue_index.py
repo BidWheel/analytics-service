@@ -1,21 +1,12 @@
-from sqlalchemy import func, inspect, or_, select, text
+from sqlalchemy import inspect, text
 from sqlalchemy.dialects import postgresql
 
-from app.models import Event, EventStatus
+from app.services.event_processing import _pick_next_query
 
 
 def _claim_query():
-    """The worker's claim query (see ``process_pending_events``)."""
-    return (
-        select(Event)
-        .where(
-            Event.status == EventStatus.pending,
-            or_(Event.next_retry_at.is_(None), Event.next_retry_at <= func.now()),
-        )
-        .order_by(Event.received_at, Event.id)
-        .limit(100)
-        .with_for_update(skip_locked=True)
-    )
+    """The queue-head query of the worker's atomic claim (see ``_claim_next``)."""
+    return _pick_next_query()
 
 
 def test_pending_queue_index_exists_and_is_partial(db_session):

@@ -27,10 +27,10 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, null, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DataError, IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import get_settings
 from app.core.errors import ConflictError
@@ -219,7 +219,7 @@ def _record_failure(
 ) -> str:
     """Account for a failed attempt: either schedule a retry or give up.
 
-    The attempt itself was already counted when the event was claimed (``_claim_events``).
+    The attempt itself was already counted when the event was claimed (``_claim_next``).
     An error of the whole batch (``batch_error=True``) says nothing about this particular event,
     so it is never treated as permanent: the event is retried until attempts are exhausted.
 
@@ -270,74 +270,89 @@ def _record_batch_failure(
     return result
 
 
-_DUE = or_(Event.next_retry_at.is_(None), Event.next_retry_at <= func.now())
+def _due(model) -> object:
+    return or_(model.next_retry_at.is_(None), model.next_retry_at <= func.now())
 
 
-def _claim_event(db: Session, event: Event) -> bool:
-    """Durably start an attempt for one event, right before its processor runs.
+def _pick_next_query():
+    """The queue head: the oldest due ``pending`` event that no other transaction is locking.
 
-    Runs in its own short transaction (a separate connection), so it is committed even if the
-    worker is killed or hangs afterwards: ``attempts += 1`` plus a lease
-    (``next_retry_at = now + lease``) that keeps other workers away. The ``UPDATE`` is atomic and
-    re-checks the conditions, so of several workers only one claims the event. Returns ``False``
-    if the event is no longer claimable (taken by another worker, already handled, ...).
-    Only the event that is about to run is charged: its batch neighbours are untouched.
+    ``FOR UPDATE SKIP LOCKED`` makes a worker step over rows another worker is claiming at this
+    very moment instead of waiting for them. Served by the partial index
+    ``ix_events_pending_queue``.
+    """
+    e = aliased(Event)
+    return (
+        select(e.id)
+        .where(e.status == EventStatus.pending, _due(e))
+        .order_by(e.received_at, e.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+
+
+def _claim_next(db: Session) -> tuple[UUID, bool] | None:
+    """Atomically take the next event off the queue; ``None`` if nothing is available.
+
+    One statement picks the queue head with ``SKIP LOCKED`` and updates it, so concurrent
+    workers never see the same candidate list and never wait for each other: each one gets a
+    different event. It runs in its own short transaction (a separate connection), so the claim is
+    committed even if the worker is killed or hangs afterwards: ``attempts += 1`` plus a lease
+    (``next_retry_at = now + lease``) that keeps other workers away. Only the event that is about
+    to run is charged: its batch neighbours are untouched.
+
+    An event whose attempts are already used up (its last attempt never finished: the worker was
+    lost) is not run again: it is failed with a ``WorkerLost`` error in the same statement.
+
+    Returns ``(event_id, abandoned)``.
     """
     settings = get_settings()
     now = datetime.now(timezone.utc)
+    lost = Event.attempts >= settings.event_max_attempts
     stmt = (
         update(Event)
-        .where(
-            Event.id == event.id,
-            Event.status == EventStatus.pending,
-            _DUE,
-            Event.attempts < settings.event_max_attempts,
-        )
+        .where(Event.id == _pick_next_query().scalar_subquery())
         .values(
-            attempts=Event.attempts + 1,
-            last_attempt_at=now,
-            next_retry_at=now + timedelta(seconds=settings.event_lease_seconds),
-        )
-    )
-    with db.get_bind().begin() as conn:
-        if conn.execute(stmt).rowcount != 1:
-            return False
-    # Reload the committed values and lock the row for the processing transaction.
-    db.refresh(event, with_for_update=True)
-    return True
-
-
-def _abandon_event(db: Session, event: Event) -> bool:
-    """Fail a due ``pending`` event whose attempts are all used up without a recorded outcome.
-
-    That happens when a worker was lost (killed or hung) during the last attempt. The processor
-    is not run again. Returns ``True`` if this call failed the event.
-    """
-    settings = get_settings()
-    stmt = (
-        update(Event)
-        .where(
-            Event.id == event.id,
-            Event.status == EventStatus.pending,
-            _DUE,
-            Event.attempts >= settings.event_max_attempts,
-        )
-        .values(
-            status=EventStatus.failed,
-            next_retry_at=None,
-            last_error=(
-                f"WorkerLost: attempt {event.attempts} never finished "
-                "(the worker died or hung while processing this event)"
+            status=case(
+                (lost, EventStatus.failed.value), else_=EventStatus.pending.value
+            ).cast(Event.status.type),
+            attempts=case((lost, Event.attempts), else_=Event.attempts + 1),
+            last_attempt_at=case((lost, Event.last_attempt_at), else_=now),
+            next_retry_at=case(
+                (lost, null()), else_=now + timedelta(seconds=settings.event_lease_seconds)
+            ),
+            last_error=case(
+                (
+                    lost,
+                    func.concat(
+                        "WorkerLost: attempt ", Event.attempts, " never finished "
+                        "(the worker died or hung while processing this event)",
+                    ),
+                ),
+                else_=Event.last_error,
             ),
         )
+        .returning(Event.id, Event.status)
+        .execution_options(synchronize_session=False)
     )
     with db.get_bind().begin() as conn:
-        done = conn.execute(stmt).rowcount == 1
-    if done:
-        logger.error(
-            "Event abandoned after %d unfinished attempt(s) id=%s", event.attempts, event.id
-        )
-    return done
+        row = conn.execute(stmt).first()
+    if row is None:
+        return None
+    abandoned = row.status == EventStatus.failed
+    if abandoned:
+        logger.error("Event abandoned after unfinished attempt(s) id=%s", row.id)
+    return row.id, abandoned
+
+
+def _load_claimed(db: Session, event_id: UUID) -> Event:
+    """Load the claimed event (fresh, committed values) and lock it for the batch transaction."""
+    return db.scalars(
+        select(Event)
+        .where(Event.id == event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one()
 
 
 def _notify(callback: Callable[[], None] | None, name: str) -> None:
@@ -369,10 +384,11 @@ def process_pending_events(
 ) -> ProcessingResult:
     """Process pending events, oldest first, until none are left (or ``max_events`` is hit).
 
-    Each event is claimed individually, right before its processor runs (see ``_claim_event``):
-    an atomic, immediately committed ``UPDATE`` that counts the attempt and leases the event, so
-    several workers can run in parallel without handling the same event twice, and an event whose
-    processor hangs or kills the worker still uses up attempts (its batch neighbours do not).
+    Each event is claimed individually, right before its processor runs (see ``_claim_next``):
+    one atomic, immediately committed ``UPDATE`` picks the queue head with ``SKIP LOCKED``, counts
+    the attempt and leases the event. Several workers can run in parallel without handling the
+    same event twice and without waiting for each other, and an event whose processor hangs or
+    kills the worker still uses up attempts (its batch neighbours do not).
     Every batch is committed as a unit; a failing event does not affect the others. Events
     waiting for a retry or leased (``next_retry_at`` in the future) are skipped until due.
 
@@ -400,30 +416,26 @@ def process_pending_events(
         if _stop_requested(should_stop):
             break
         limit = batch_size if max_events is None else min(batch_size, max_events - result.total)
-        candidates = db.scalars(
-            select(Event)
-            .where(Event.status == EventStatus.pending, _DUE)
-            .order_by(Event.received_at, Event.id)
-            .limit(limit)
-        ).all()
-        if not candidates:
-            break
         event_ids: list[UUID] = []  # events claimed (charged an attempt) in this batch
         counts: dict[tuple[date, str], int] = {}
         batch = ProcessingResult()
         stopping = False
+        exhausted = False
         try:
-            for event in candidates:
+            for _ in range(limit):
                 if _stop_requested(should_stop):
                     stopping = True
                     break
-                if event.attempts >= get_settings().event_max_attempts:
-                    # Its last attempt never finished: the worker was lost. Do not run it again.
-                    if _abandon_event(db, event):
-                        batch.failed += 1
+                claimed = _claim_next(db)
+                if claimed is None:
+                    exhausted = True  # nothing left that other workers are not holding
+                    break
+                claimed_id, abandoned = claimed
+                if abandoned:
+                    # Its last attempt never finished: the worker was lost. Not run again.
+                    batch.failed += 1
                     continue
-                if not _claim_event(db, event):
-                    continue  # another worker got it first
+                event = _load_claimed(db, claimed_id)
                 event_ids.append(event.id)
                 outcome = _process_one(db, event)
                 _notify(on_event, "on_event")
@@ -431,8 +443,9 @@ def process_pending_events(
                 if outcome == "processed":
                     key = (event_day(event), event.event_type)
                     counts[key] = counts.get(key, 0) + 1
-            flush_daily_stats(db, counts)
-            db.commit()
+            if event_ids:  # abandoned events were already committed by their own claim
+                flush_daily_stats(db, counts)
+                db.commit()
         except Exception as exc:
             # Statuses and stats are committed together or not at all. The whole batch is rolled
             # back, so charge each of its events an attempt; otherwise a persistent failure here
@@ -447,11 +460,10 @@ def process_pending_events(
         result.processed += batch.processed
         result.retried += batch.retried
         result.failed += batch.failed
-        _notify(on_batch, "on_batch")
-        if stopping:
+        if event_ids or batch.total:  # an empty pass (queue drained) is not a batch
+            _notify(on_batch, "on_batch")
+        if stopping or exhausted:
             break
-        if not event_ids and not batch.failed:
-            break  # everything was taken by other workers: nothing more to do for now
     if result.total:
         logger.info(
             "Processed events: ok=%d retry_scheduled=%d failed=%d",

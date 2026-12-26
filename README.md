@@ -113,7 +113,10 @@ curl -H "X-API-Key: $API_KEY" "localhost:8000/reports/daily?date_from=2026-12-01
 `POST /events` stores events as `pending`. The worker command picks them up (oldest first),
 runs the processor registered for the event type (if any), increments
 `daily_event_stats` (bucketed by UTC day of `occurred_at`) and sets the status to `processed`.
-Rows are claimed with `FOR UPDATE SKIP LOCKED`, so several workers can run in parallel.
+Rows are claimed one at a time with a single atomic statement
+(`UPDATE ... WHERE id = (SELECT ... ORDER BY received_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)`),
+so several workers can run in parallel: each one gets a different event and a worker never waits
+for a row another worker is claiming (there is no shared candidate list to compete over).
 
 Stats are aggregated per batch: the worker counts the processed events of a batch in memory and
 writes one upsert per `(day, event_type)` key, in sorted key order, in the same transaction as the

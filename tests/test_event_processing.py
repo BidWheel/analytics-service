@@ -402,3 +402,41 @@ def test_end_to_end_ingest_then_process(app, client, db_session, valid_event):
 
     assert "processed=1 retried=0 failed=0" in result.output
     assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 1}
+
+
+def test_claims_hand_out_different_events_and_charge_one_attempt_each(db_session, make_event):
+    first, second = make_event(offset=0), make_event(offset=1)
+
+    one = event_processing._claim_next(db_session)
+    two = event_processing._claim_next(db_session)
+
+    assert one == (first, False)  # oldest first
+    assert two == (second, False)  # the leased first event is not offered again
+    assert event_processing._claim_next(db_session) is None
+    db_session.expire_all()
+    assert [db_session.get(Event, i).attempts for i in (first, second)] == [1, 1]
+
+
+def test_worker_does_not_wait_for_an_event_another_worker_is_claiming(db_session, make_event):
+    from sqlalchemy import text
+
+    locked, other = make_event(offset=0), make_event(offset=1)
+    # Fail fast instead of hanging if the worker waits for the locked row (the old behaviour).
+    db_session.execute(text("SET lock_timeout = '2s'"))
+    db_session.commit()
+    holder = db_session.get_bind().connect()
+    tx = holder.begin()
+    holder.execute(select(Event.id).where(Event.id == locked).with_for_update())
+    try:
+        result = process_pending_events(db_session)
+    finally:
+        tx.rollback()
+        holder.close()
+        db_session.execute(text("RESET lock_timeout"))
+        db_session.commit()
+
+    assert (result.processed, result.failed) == (1, 0)
+    assert _status(db_session, other) == EventStatus.processed
+    # the row held by the other worker was stepped over, not touched
+    assert _status(db_session, locked) == EventStatus.pending
+    assert db_session.get(Event, locked).attempts == 0
