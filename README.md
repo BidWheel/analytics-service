@@ -230,6 +230,10 @@ than Docker's stop grace period (10 s by default) is still killed; raise `stop_g
 the `worker` service if you have such processors. The idle wait between polls is interrupted by the
 signal as well.
 
+**Idle polling and `--interval`.** While the worker waits between polls it still beats (heartbeat
+file and watchdog) every second, so `--interval` may be larger than `WORKER_WATCHDOG_TIMEOUT` or
+`WORKER_HEARTBEAT_MAX_AGE` without an idle worker being killed or reported `unhealthy`.
+
 `api` and `worker` have `restart: unless-stopped` in `docker-compose.yml`, so a crashed process
 (or a container that exited) is started again. Docker Compose only *reports* the `unhealthy`
 status; it does **not** restart a container that is running but unhealthy. So the worker has a

@@ -51,7 +51,7 @@ services:
     tmpfs:
       - /tmp
     healthcheck:
-      # The loop touches a heartbeat file every iteration (<= --interval, 5 s by default).
+      # The loop touches a heartbeat file every iteration and every second while idle.
       # worker_health.py is stdlib-only (no Flask import, so it is cheap) and is the same code
       # `flask worker-health` runs; the threshold is WORKER_HEARTBEAT_MAX_AGE (default 60 s).
       test: ["CMD", "python", "worker_health.py"]

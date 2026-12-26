@@ -3,6 +3,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 import click
@@ -33,6 +34,23 @@ def _run_once(batch_size: int, limit: int | None, on_batch=None, should_stop=Non
         raise
     finally:
         SessionLocal.remove()
+
+
+def _idle_wait(stop: threading.Event, interval: float, beat, step: float = 1.0) -> None:
+    """Sleep ``interval`` seconds between polls, beating every ``step`` seconds.
+
+    An idle worker is alive, so the heartbeat file and the watchdog must keep being refreshed
+    while it waits; otherwise an ``--interval`` longer than the watchdog timeout (or
+    ``WORKER_HEARTBEAT_MAX_AGE``) would get an idle worker killed or marked unhealthy.
+    Returns early as soon as ``stop`` is set.
+    """
+    deadline = time.monotonic() + interval
+    while not stop.is_set():
+        beat()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        stop.wait(min(step, remaining))
 
 
 def _touch_heartbeat() -> None:
@@ -90,7 +108,7 @@ def register_cli(app: Flask) -> None:
                 else:
                     if result.total and not stop.is_set():
                         continue  # there may be more work: poll again immediately
-                stop.wait(interval)
+                _idle_wait(stop, interval, beat)
         finally:
             if watchdog is not None:
                 watchdog.stop()
