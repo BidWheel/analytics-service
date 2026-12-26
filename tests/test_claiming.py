@@ -41,8 +41,9 @@ def test_claim_fresh_takes_a_group_oldest_first_and_charges_one_attempt(db_sessi
     assert claimed == ids[:3]
     attempts = [_reload(db_session, i).attempts for i in ids]
     assert attempts == [1, 1, 1, 0, 0]
-    leased = _reload(db_session, ids[0]).next_retry_at
-    assert leased > datetime.now(timezone.utc)
+    first = _reload(db_session, ids[0])
+    assert first.lease_expires_at > datetime.now(timezone.utc)
+    assert first.next_retry_at is None
     # the leased group is not offered again, the rest is
     assert event_processing._claim_fresh(db_session, 10) == ids[3:]
     assert event_processing._claim_fresh(db_session, 10) == []
@@ -122,6 +123,7 @@ def test_stop_returns_events_claimed_ahead_untouched(db_session, make_event):
         # claimed ahead of time, then given back: as if never claimed
         assert (event.status, event.attempts) == (EventStatus.pending, 0)
         assert event.next_retry_at is None and event.last_attempt_at is None
+        assert event.lease_expires_at is None
     # and a later run picks them all up
     assert process_pending_events(db_session).processed == 5
 

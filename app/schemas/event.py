@@ -1,9 +1,11 @@
 import json
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AwareDatetime, BaseModel, ConfigDict, Field, computed_field, field_validator,
+)
 
 from app.core.config import get_settings
 from app.models import EventStatus
@@ -58,7 +60,17 @@ class EventRead(BaseModel):
     # Only the exception class name is exposed. The message (SQL, parameters, paths, ...) stays
     # in the database (`events.last_error`) and the logs, never in API responses.
     last_error_type: str | None = Field(default=None, validation_alias="last_error")
+    # Time of the next attempt while a retry is scheduled; never a worker's lease.
     next_retry_at: datetime | None
+    lease_expires_at: datetime | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def processing(self) -> bool:
+        """True while a worker holds a live lease on the event (it is being processed now)."""
+        if self.status != EventStatus.pending or self.lease_expires_at is None:
+            return False
+        return self.lease_expires_at > datetime.now(timezone.utc)
 
     @field_validator("last_error_type", mode="before")
     @classmethod

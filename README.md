@@ -43,6 +43,12 @@ Behaviour that differs from earlier versions; clients must be updated:
   for `processed`.
 - `process-events` prints an extra `retried=N`; events that used to fail at once are now retried.
 
+- **New `processing` field** (boolean) on events: `true` means a worker is handling the event
+  right now (it holds a live lease). `next_retry_at` now means only "a retry is scheduled for
+  this time". It used to double as the lease end, so a `pending` event with a future
+  `next_retry_at` could be either. Now `processing: true` = being processed, `next_retry_at` set
+  = waiting for a retry. Apply migration `0004` before deploying the new code.
+
 ## Authentication
 `/events` and `/reports` require an API key in the `X-API-Key` header (`/health*` is public).
 Keys are configured with `API_KEYS` (comma-separated, so keys can be rotated without downtime).
@@ -172,10 +178,15 @@ rollback is logged (`Batch rolled back (N events, failure #K in this run)`).
 
 ### Retries and error accounting
 Every attempt is recorded on the event: `attempts`, `last_error` (`ExcType: message`, truncated
-to 2000 chars), `last_attempt_at` and `next_retry_at`.
+to 2000 chars), `last_attempt_at`, `next_retry_at` (when a scheduled retry may start) and
+`lease_expires_at` (until when a worker holds the event while it runs). The two time fields are
+never set together: a claim clears `next_retry_at` and sets the lease, a failed attempt clears the
+lease and sets `next_retry_at`.
 
 The API returns `attempts`, `last_error_type` (only the exception class name, e.g.
-`OperationalError`) and `next_retry_at`. The error **message** can contain SQL, parameters, hosts
+`OperationalError`), `next_retry_at` and `processing` (`true` while the lease is live, so a
+client can tell an event being processed from one waiting for a retry; the lease time itself is
+internal). The error **message** can contain SQL, parameters, hosts
 or paths, so it is never exposed by the API: read `events.last_error` in the database or the
 application logs instead.
 - A failed attempt rolls back its changes; the event stays `pending` and is retried after an
@@ -190,7 +201,7 @@ application logs instead.
 - A successful attempt clears `last_error`; stats are counted only once, on success.
 - **Poison events (a processor that hangs or kills the worker).** The attempt is counted *before*
   the processor runs: right before each event the worker claims it with an atomic `UPDATE` in its
-  own committed transaction (`attempts += 1`, and a lease: `next_retry_at = now +
+  own committed transaction (`attempts += 1`, and a lease: `lease_expires_at = now +
   EVENT_LEASE_SECONDS`, default 60). If the worker is then killed (e.g. by the watchdog), the
   rolled-back batch transaction cannot lose the attempt, and the leased event does not sit at the
   head of the queue. After the lease it is claimed again, so the lease is the delay of crash

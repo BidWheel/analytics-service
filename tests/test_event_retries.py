@@ -64,11 +64,12 @@ def _get(db_session, event_id):
 
 
 def _make_due(db_session, event_id):
-    """Pretend the backoff has elapsed."""
+    """Pretend the backoff (and any lease) has elapsed."""
+    past = datetime.now(timezone.utc) - timedelta(seconds=1)
     db_session.execute(
         update(Event)
         .where(Event.id == event_id)
-        .values(next_retry_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+        .values(next_retry_at=past, lease_expires_at=past)
     )
     db_session.commit()
 
@@ -502,7 +503,7 @@ def test_attempt_is_committed_before_the_processor_runs(db_session, make_event):
         def process(self, db, event):
             with db_session.get_bind().connect() as other:  # a different connection
                 seen["row"] = other.execute(
-                    select(Event.attempts, Event.next_retry_at).where(Event.id == event.id)
+                    select(Event.attempts, Event.lease_expires_at).where(Event.id == event.id)
                 ).one()
 
     event_processing.register_processor("flaky", Spy())
@@ -515,8 +516,8 @@ def test_attempt_is_committed_before_the_processor_runs(db_session, make_event):
     assert attempts == 1  # already durable while the processor is still running
     assert lease >= before + timedelta(seconds=get_settings().event_lease_seconds - 1)
     event = _get(db_session, event_id)
-    assert (event.status, event.attempts, event.next_retry_at) == (
-        EventStatus.processed, 1, None
+    assert (event.status, event.attempts, event.next_retry_at, event.lease_expires_at) == (
+        EventStatus.processed, 1, None, None
     )
 
 
@@ -532,7 +533,8 @@ def test_poison_event_that_kills_the_worker_ends_up_failed(db_session, make_even
         _crash_run(db_session)
         event = _get(db_session, event_id)
         assert (event.status, event.attempts) == (EventStatus.pending, attempt)  # not lost
-        assert event.next_retry_at > datetime.now(timezone.utc)  # leased, not first in line
+        assert event.lease_expires_at > datetime.now(timezone.utc)  # leased, not first in line
+        assert event.next_retry_at is None  # a lease is not a scheduled retry
 
     _make_due(db_session, event_id)
     result = process_pending_events(db_session)
@@ -541,7 +543,7 @@ def test_poison_event_that_kills_the_worker_ends_up_failed(db_session, make_even
     assert event.status == EventStatus.failed
     assert event.attempts == MAX_ATTEMPTS
     assert event.last_error.startswith("WorkerLost")
-    assert event.next_retry_at is None
+    assert event.next_retry_at is None and event.lease_expires_at is None
     assert (result.processed, result.failed) == (1, 1)
     assert hangs.calls == MAX_ATTEMPTS  # the processor is not run again for the lost event
     # the healthy neighbour was never charged for the crashes
@@ -568,7 +570,7 @@ def test_events_claimed_by_another_worker_are_skipped(db_session, make_event):
     event_id = make_event()
     db_session.execute(
         update(Event).where(Event.id == event_id).values(
-            attempts=1, next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=300)
+            attempts=1, lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=300)
         )
     )
     db_session.commit()
@@ -577,6 +579,55 @@ def test_events_claimed_by_another_worker_are_skipped(db_session, make_event):
 
     assert result.total == 0
     assert processor.calls == 0
+
+
+def test_retry_wait_and_lease_are_separate_fields(db_session, make_event):
+    """A retry waits in next_retry_at; a claimed event holds a lease, never both."""
+    seen = {}
+
+    class Spy:
+        def process(self, db, event):
+            with db_session.get_bind().connect() as other:
+                seen[event.attempts] = other.execute(
+                    select(Event.next_retry_at, Event.lease_expires_at).where(Event.id == event.id)
+                ).one()
+            if event.attempts == 1:
+                raise RuntimeError("boom")
+
+    event_processing.register_processor("flaky", Spy())
+    event_id = make_event()
+
+    process_pending_events(db_session)  # attempt 1 fails
+    waiting = _get(db_session, event_id)
+    assert waiting.next_retry_at is not None and waiting.lease_expires_at is None
+
+    _make_due(db_session, event_id)
+    process_pending_events(db_session)  # attempt 2 succeeds
+
+    assert seen[1][0] is None and seen[1][1] is not None  # claimed: lease only
+    assert seen[2][0] is None and seen[2][1] is not None  # the retry started: lease only
+    done = _get(db_session, event_id)
+    assert (done.status, done.next_retry_at, done.lease_expires_at) == (
+        EventStatus.processed, None, None
+    )
+
+
+def test_retry_wait_blocks_claiming_but_lease_expiry_alone_does_not(db_session, make_event):
+    processor = Flaky(failures=0)
+    event_processing.register_processor("flaky", processor)
+    event_id = make_event()
+    future = datetime.now(timezone.utc) + timedelta(seconds=300)
+    db_session.execute(
+        update(Event).where(Event.id == event_id).values(attempts=1, next_retry_at=future)
+    )
+    db_session.commit()
+    assert process_pending_events(db_session).total == 0  # still waiting for its retry
+
+    db_session.execute(
+        update(Event).where(Event.id == event_id).values(next_retry_at=None)
+    )
+    db_session.commit()
+    assert process_pending_events(db_session).processed == 1
 
 
 @pytest.mark.parametrize("error", [

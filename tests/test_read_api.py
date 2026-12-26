@@ -52,10 +52,41 @@ def test_list_events_newest_first_with_full_representation(client, add_events):
     item = response.get_json()["items"][0]
     assert set(item) == {
         "id", "event_type", "source", "user_id", "session_id", "payload", "occurred_at",
-        "received_at", "status", "attempts", "last_error_type", "next_retry_at",
+        "received_at", "status", "attempts", "last_error_type", "next_retry_at", "processing",
     }
     assert item["status"] == "pending"
     assert item["payload"] == {"i": 2}
+
+
+def _now(**delta):
+    return datetime.now(timezone.utc) + timedelta(**delta)
+
+
+def test_processing_flag_tells_a_leased_event_from_a_scheduled_retry(client, add_events):
+    queued = add_events(1)[0]
+    leased = add_events(1, attempts=1, lease_expires_at=_now(seconds=60))[0]
+    waiting = add_events(1, attempts=1, next_retry_at=_now(seconds=60), last_error="X: y")[0]
+    expired = add_events(1, attempts=1, lease_expires_at=_now(seconds=-5))[0]
+    done = add_events(1, status=EventStatus.processed, attempts=1)[0]
+
+    def state(event_id):
+        item = client.get(f"/events/{event_id}").get_json()
+        return item["processing"], item["next_retry_at"] is not None
+
+    assert state(queued) == (False, False)
+    assert state(leased) == (True, False)  # being processed: no retry time
+    assert state(waiting) == (False, True)  # waiting for a retry: has a retry time
+    assert state(expired) == (False, False)  # lease ran out (worker lost): back in the queue
+    assert state(done) == (False, False)
+
+
+def test_processing_flag_is_in_the_list_and_lease_time_is_not_exposed(client, add_events):
+    leased = add_events(1, attempts=1, lease_expires_at=_now(seconds=60))[0]
+
+    item = client.get("/events").get_json()["items"][0]
+
+    assert item["id"] == leased and item["processing"] is True
+    assert "lease_expires_at" not in item
 
 
 def test_pagination_pages_do_not_overlap(client, add_events):

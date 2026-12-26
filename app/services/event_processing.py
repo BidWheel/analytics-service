@@ -10,7 +10,7 @@ attempts are used up the event becomes ``failed`` and is not retried automatical
 re-queued with ``requeue_failed_events``.
 
 The attempt is counted *before* the processor runs: right before each event the worker claims it
-in its own committed transaction (``attempts += 1`` and a lease in ``next_retry_at``). If the
+in its own committed transaction (``attempts += 1`` and a lease in ``lease_expires_at``). If the
 worker is then killed or hangs (e.g. by the watchdog) on that event, the rolled-back batch
 transaction cannot lose the attempt, so such a "poison" event is retried only after the lease and
 ends up ``failed`` after ``EVENT_MAX_ATTEMPTS`` instead of looping forever.
@@ -34,7 +34,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import case, func, null, or_, select, update
+from sqlalchemy import and_, case, func, null, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DataError, IntegrityError
@@ -214,6 +214,7 @@ def _process_one(db: Session, event: Event) -> str:
             event.status = EventStatus.processed
             event.last_attempt_at = now
             event.next_retry_at = None
+            event.lease_expires_at = None
             event.last_error = None
     except Exception as exc:
         # The savepoint rolled back: neither the stats nor the status change were kept.
@@ -235,6 +236,7 @@ def _record_failure(
     """
     event.last_attempt_at = now
     event.last_error = _format_error(exc)
+    event.lease_expires_at = None  # the attempt is over, the worker no longer holds the event
     permanent = not batch_error and isinstance(exc, PERMANENT_ERRORS)
     if permanent or event.attempts >= get_settings().event_max_attempts:
         event.status = EventStatus.failed
@@ -279,7 +281,11 @@ def _record_batch_failure(
 
 
 def _due(model) -> object:
-    return or_(model.next_retry_at.is_(None), model.next_retry_at <= func.now())
+    """Neither waiting for a retry (next_retry_at) nor leased by a worker (lease_expires_at)."""
+    return and_(
+        or_(model.next_retry_at.is_(None), model.next_retry_at <= func.now()),
+        or_(model.lease_expires_at.is_(None), model.lease_expires_at <= func.now()),
+    )
 
 
 def _pick_next_query():
@@ -318,8 +324,9 @@ def _claim_next(db: Session) -> tuple[UUID, bool] | None:
     workers never see the same candidate list and never wait for each other: each one gets a
     different event. It runs in its own short transaction (a separate connection), so the claim is
     committed even if the worker is killed or hangs afterwards: ``attempts += 1`` plus a lease
-    (``next_retry_at = now + lease``) that keeps other workers away. Only the event that is about
-    to run is charged: its batch neighbours are untouched.
+    (``lease_expires_at = now + lease``) that keeps other workers away. ``next_retry_at`` is
+    cleared: it only ever means "a retry is scheduled". Only the event that is about to run is
+    charged: its batch neighbours are untouched.
 
     An event whose attempts are already used up (its last attempt never finished: the worker was
     lost) is not run again: it is failed with a ``WorkerLost`` error in the same statement.
@@ -338,7 +345,9 @@ def _claim_next(db: Session) -> tuple[UUID, bool] | None:
             ).cast(Event.status.type),
             attempts=case((lost, Event.attempts), else_=Event.attempts + 1),
             last_attempt_at=case((lost, Event.last_attempt_at), else_=now),
-            next_retry_at=case(
+            # The retry (if any) starts now, so no retry time is pending any more.
+            next_retry_at=null(),
+            lease_expires_at=case(
                 (lost, null()), else_=now + timedelta(seconds=settings.event_lease_seconds)
             ),
             last_error=case(
@@ -398,7 +407,8 @@ def _claim_fresh(db: Session, size: int) -> list[UUID]:
         .values(
             attempts=1,
             last_attempt_at=now,
-            next_retry_at=now + timedelta(seconds=settings.event_lease_seconds),
+            next_retry_at=null(),
+            lease_expires_at=now + timedelta(seconds=settings.event_lease_seconds),
         )
         .returning(Event.id, Event.received_at)
         .execution_options(synchronize_session=False)
@@ -462,6 +472,7 @@ def _release_unstarted(events: list[Event]) -> None:
         event.attempts = 0
         event.last_attempt_at = None
         event.next_retry_at = None
+        event.lease_expires_at = None
 
 
 def _notify(callback: Callable[[], None] | None, name: str) -> None:
@@ -502,7 +513,7 @@ def process_pending_events(
     earlier unfinished attempt one by one, so an event whose processor hangs or kills the worker
     is isolated after at most one crash of a group, and then uses up attempts on its own.
     Every batch is committed as a unit; a failing event does not affect the others. Events
-    waiting for a retry or leased (``next_retry_at`` in the future) are skipped until due.
+    waiting for a retry (``next_retry_at``) or leased (``lease_expires_at``) are skipped until due.
 
     The daily statistics of a batch are aggregated in memory and written once per
     ``(day, event_type)`` in sorted order, which avoids lock waits and deadlocks between
@@ -625,6 +636,7 @@ def requeue_failed_event(db: Session, event_id: UUID) -> tuple[Event | None, boo
     event.status = EventStatus.pending
     event.attempts = 0
     event.next_retry_at = None
+    event.lease_expires_at = None
     db.commit()
     logger.info("Re-queued failed event id=%s", event_id)
     return event, True
@@ -658,6 +670,7 @@ def requeue_failed_events(
         event.status = EventStatus.pending
         event.attempts = 0
         event.next_retry_at = None
+        event.lease_expires_at = None
     db.commit()
     if events:
         logger.info("Re-queued %d failed events", len(events))

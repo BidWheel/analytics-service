@@ -43,7 +43,10 @@ class Event(Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_error: Mapped[str | None] = mapped_column(Text)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the next attempt may start (backoff); set only while a retry is scheduled.
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # While in the future the event is claimed by a worker (being processed); other workers skip it.
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         Index("ix_events_type_occurred_at", "event_type", "occurred_at"),

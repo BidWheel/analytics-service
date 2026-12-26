@@ -316,7 +316,9 @@ def test_should_stop_ends_the_run_between_events_and_commits_the_done_ones(
     assert _stats(db_session) == {(date(2026, 12, 25), "page_view"): 2}
     # events that were not started are untouched: no attempt charged, no lease
     untouched = db_session.get(Event, ids[-1])
-    assert (untouched.attempts, untouched.next_retry_at) == (0, None)
+    assert (untouched.attempts, untouched.next_retry_at, untouched.lease_expires_at) == (
+        0, None, None
+    )
 
     # a later run (the restarted worker) finishes the rest
     assert process_pending_events(db_session).processed == 3
@@ -426,7 +428,7 @@ def test_event_of_a_live_worker_is_not_taken_even_after_its_lease_expired(db_ses
     event_id = make_event()
     db_session.execute(
         update(Event).where(Event.id == event_id).values(
-            attempts=1, next_retry_at=datetime.now(timezone.utc) - timedelta(seconds=1)
+            attempts=1, lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)
         )
     )
     db_session.commit()
