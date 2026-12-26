@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     # also the delay of crash recovery: keep it short. A live worker needs no long lease: it holds
     # a row lock on the event until its batch commits, and other workers skip locked rows.
     event_lease_seconds: float = 60.0
+    # Fresh events (never attempted) are claimed up to this many at once, with one statement and
+    # one commit. Events with an earlier unfinished attempt are always claimed one by one, so a
+    # "poison" event can still be isolated. 1 = claim every event separately.
+    event_claim_batch_size: int = 10
+    # Claim transactions use `synchronous_commit = off` (no fsync wait per claim). A claim survives
+    # the death of a worker either way; only a crash of Postgres itself can lose the last few
+    # claims, and then those events are simply processed again.
+    event_claim_async_commit: bool = True
     # File the `process-events --watch` worker touches on every loop; used by its healthcheck.
     worker_heartbeat_file: str = "/tmp/worker-heartbeat"
     # The `--watch` worker exits (so Docker restarts it) if it makes no progress for this many

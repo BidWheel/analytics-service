@@ -18,7 +18,10 @@ from app.watchdog import Watchdog
 logger = logging.getLogger(__name__)
 
 
-def _run_once(batch_size: int, limit: int | None, on_batch=None, should_stop=None):
+def _run_once(
+    batch_size: int, limit: int | None, on_batch=None, should_stop=None,
+    claim_batch_size: int | None = None,
+):
     """Run one pass; ``on_batch`` is the progress callback (after every event and batch).
 
     ``should_stop`` lets a shutdown signal end the pass between events, not drain the queue.
@@ -27,7 +30,7 @@ def _run_once(batch_size: int, limit: int | None, on_batch=None, should_stop=Non
     try:
         return process_pending_events(
             db, batch_size=batch_size, max_events=limit, on_batch=on_batch, on_event=on_batch,
-            should_stop=should_stop,
+            should_stop=should_stop, claim_batch_size=claim_batch_size,
         )
     except Exception:
         db.rollback()
@@ -65,16 +68,18 @@ def register_cli(app: Flask) -> None:
     @app.cli.command("process-events")
     @click.option("--batch-size", default=100, show_default=True, type=click.IntRange(min=1),
                   help="Events claimed and committed per transaction.")
+    @click.option("--claim-batch-size", default=None, type=click.IntRange(min=1),
+                  help="Fresh events claimed per statement (default: EVENT_CLAIM_BATCH_SIZE).")
     @click.option("--limit", default=None, type=click.IntRange(min=1),
                   help="Stop after this many events (per run).")
     @click.option("--watch", is_flag=True,
                   help="Keep running: poll for new pending events until stopped.")
     @click.option("--interval", default=5.0, show_default=True, type=click.FloatRange(min=0.1),
                   help="Seconds to sleep between polls when --watch is used.")
-    def process_events(batch_size, limit, watch, interval):
+    def process_events(batch_size, claim_batch_size, limit, watch, interval):
         """Process pending events: update daily_event_stats and event status."""
         if not watch:
-            result = _run_once(batch_size, limit)
+            result = _run_once(batch_size, limit, claim_batch_size=claim_batch_size)
             click.echo(
                 f"processed={result.processed} retried={result.retried} failed={result.failed}"
             )
@@ -102,7 +107,10 @@ def register_cli(app: Flask) -> None:
                 try:
                     # Beat after every event and batch: a long run or one slow batch can outlast
                     # --max-age and the watchdog timeout.
-                    result = _run_once(batch_size, limit, on_batch=beat, should_stop=stop.is_set)
+                    result = _run_once(
+                        batch_size, limit, on_batch=beat, should_stop=stop.is_set,
+                        claim_batch_size=claim_batch_size,
+                    )
                 except Exception:
                     logger.exception("Event worker iteration failed")
                 else:

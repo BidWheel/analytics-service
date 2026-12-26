@@ -15,13 +15,20 @@ worker is then killed or hangs (e.g. by the watchdog) on that event, the rolled-
 transaction cannot lose the attempt, so such a "poison" event is retried only after the lease and
 ends up ``failed`` after ``EVENT_MAX_ATTEMPTS`` instead of looping forever.
 
+Claims are cheap: they commit with ``synchronous_commit = off`` (a claim survives the death of a
+worker, only a Postgres crash can lose it), and fresh events (never attempted) are claimed in
+small groups with one statement. Events with an earlier unfinished attempt are always claimed one
+by one, so the event that actually hangs a worker can still be isolated.
+
 Errors that cannot succeed on a retry (``PermanentError`` raised by a processor, or a database
 ``DataError``/``IntegrityError``) skip the backoff: the event becomes ``failed`` right away.
 """
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
@@ -29,6 +36,7 @@ from uuid import UUID
 
 from sqlalchemy import case, func, null, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -291,6 +299,18 @@ def _pick_next_query():
     )
 
 
+@contextmanager
+def _claim_transaction(db: Session) -> Iterator[Connection]:
+    """A short transaction on its own connection, committed independently of the batch.
+
+    With ``EVENT_CLAIM_ASYNC_COMMIT`` (default) the commit does not wait for the WAL flush.
+    """
+    with db.get_bind().begin() as conn:
+        if get_settings().event_claim_async_commit:
+            conn.exec_driver_sql("SET LOCAL synchronous_commit = off")
+        yield conn
+
+
 def _claim_next(db: Session) -> tuple[UUID, bool] | None:
     """Atomically take the next event off the queue; ``None`` if nothing is available.
 
@@ -335,7 +355,7 @@ def _claim_next(db: Session) -> tuple[UUID, bool] | None:
         .returning(Event.id, Event.status)
         .execution_options(synchronize_session=False)
     )
-    with db.get_bind().begin() as conn:
+    with _claim_transaction(db) as conn:
         row = conn.execute(stmt).first()
     if row is None:
         return None
@@ -345,14 +365,103 @@ def _claim_next(db: Session) -> tuple[UUID, bool] | None:
     return row.id, abandoned
 
 
-def _load_claimed(db: Session, event_id: UUID) -> Event:
-    """Load the claimed event (fresh, committed values) and lock it for the batch transaction."""
-    return db.scalars(
-        select(Event)
-        .where(Event.id == event_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).one()
+def _claim_fresh(db: Session, size: int) -> list[UUID]:
+    """Atomically claim up to ``size`` fresh events (``attempts = 0``) with one statement.
+
+    The whole group is charged its first attempt and leased together, in one short committed
+    transaction: one round trip and one commit instead of ``size``. Only events that were never
+    attempted are taken, so an event that already has an unfinished attempt (possibly the one that
+    hangs the worker) is never grouped with others; those go through ``_claim_next``. If the
+    worker dies, the group's events are retried one by one after the lease.
+
+    Returns the ids, oldest first (empty if no fresh event is available).
+    """
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    e = aliased(Event)
+    # A CTE with FOR UPDATE is never inlined, so the rows are picked (and skipped) exactly once.
+    picked = (
+        select(e.id)
+        .where(e.status == EventStatus.pending, e.attempts == 0, _due(e))
+        .order_by(e.received_at, e.id)
+        .limit(size)
+        .with_for_update(skip_locked=True)
+        .cte("picked")
+    )
+    stmt = (
+        update(Event)
+        .where(
+            Event.id.in_(select(picked.c.id)),
+            Event.status == EventStatus.pending,
+            Event.attempts == 0,
+        )
+        .values(
+            attempts=1,
+            last_attempt_at=now,
+            next_retry_at=now + timedelta(seconds=settings.event_lease_seconds),
+        )
+        .returning(Event.id, Event.received_at)
+        .execution_options(synchronize_session=False)
+    )
+    with _claim_transaction(db) as conn:
+        rows = conn.execute(stmt).all()
+    rows.sort(key=lambda r: (r.received_at, r.id))
+    return [r.id for r in rows]
+
+
+def _load_claimed(db: Session, event_ids: list[UUID]) -> list[Event]:
+    """Load claimed events (fresh, committed values) and lock them for the batch transaction.
+
+    The row locks are what protects a live worker's events from other workers (see the lease).
+    """
+    return list(
+        db.scalars(
+            select(Event)
+            .where(Event.id.in_(event_ids))
+            .order_by(Event.received_at, Event.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+
+
+def _claim_some(
+    db: Session, room: int, bulk: bool, claim_size: int
+) -> tuple[list[Event], int, bool, bool]:
+    """Claim more events for the current batch.
+
+    Hybrid strategy. Claims start one by one (``_claim_next``, strict queue order), which also
+    takes care of retries, expired leases and lost events. Once the queue head turns out to be a
+    fresh event, the following fresh events are claimed in groups (``_claim_fresh``). When no fresh
+    event is left it falls back to single claims, so due retries are never starved.
+
+    Returns ``(events, abandoned, bulk, exhausted)``: the loaded and locked events, how many events
+    were failed as ``WorkerLost`` by the claim, whether to keep claiming in groups, and whether the
+    queue has nothing more to offer.
+    """
+    if bulk:
+        ids = _claim_fresh(db, min(claim_size, room))
+        if ids:
+            return _load_claimed(db, ids), 0, True, False
+    claimed = _claim_next(db)
+    if claimed is None:
+        return [], 0, False, True
+    event_id, abandoned = claimed
+    if abandoned:
+        return [], 1, False, False
+    events = _load_claimed(db, [event_id])
+    return events, 0, claim_size > 1 and events[0].attempts == 1, False
+
+
+def _release_unstarted(events: list[Event]) -> None:
+    """Give back claimed events that were not started (graceful stop): as if never claimed.
+
+    Only fresh events are ever claimed ahead of time, so this restores them to ``attempts = 0``.
+    """
+    for event in events:
+        event.attempts = 0
+        event.last_attempt_at = None
+        event.next_retry_at = None
 
 
 def _notify(callback: Callable[[], None] | None, name: str) -> None:
@@ -381,14 +490,17 @@ def process_pending_events(
     on_batch: Callable[[], None] | None = None,
     on_event: Callable[[], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    claim_batch_size: int | None = None,
 ) -> ProcessingResult:
     """Process pending events, oldest first, until none are left (or ``max_events`` is hit).
 
-    Each event is claimed individually, right before its processor runs (see ``_claim_next``):
-    one atomic, immediately committed ``UPDATE`` picks the queue head with ``SKIP LOCKED``, counts
-    the attempt and leases the event. Several workers can run in parallel without handling the
-    same event twice and without waiting for each other, and an event whose processor hangs or
-    kills the worker still uses up attempts (its batch neighbours do not).
+    Events are claimed right before they run (see ``_claim_some``): atomic, immediately committed
+    ``UPDATE``s pick events with ``SKIP LOCKED``, count the attempt and lease the event. Several
+    workers can run in parallel without handling the same event twice and without waiting for
+    each other. Hybrid claiming keeps it cheap: fresh events are claimed in groups of
+    ``claim_batch_size`` (default ``EVENT_CLAIM_BATCH_SIZE``, 1 = one by one), events with an
+    earlier unfinished attempt one by one, so an event whose processor hangs or kills the worker
+    is isolated after at most one crash of a group, and then uses up attempts on its own.
     Every batch is committed as a unit; a failing event does not affect the others. Events
     waiting for a retry or leased (``next_retry_at`` in the future) are skipped until due.
 
@@ -410,6 +522,9 @@ def process_pending_events(
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
+    if claim_batch_size is None:
+        claim_batch_size = get_settings().event_claim_batch_size
+    claim_size = max(1, claim_batch_size)
     result = ProcessingResult()
     batch_failures = 0
     while max_events is None or result.total < max_events:
@@ -421,29 +536,43 @@ def process_pending_events(
         batch = ProcessingResult()
         stopping = False
         exhausted = False
+        released = False
+        claimed_total = 0
+        waiting: deque[Event] = deque()  # claimed and locked, not started yet
+        bulk = False
         try:
-            for _ in range(limit):
+            while True:
                 if _stop_requested(should_stop):
                     stopping = True
                     break
-                claimed = _claim_next(db)
-                if claimed is None:
-                    exhausted = True  # nothing left that other workers are not holding
-                    break
-                claimed_id, abandoned = claimed
-                if abandoned:
-                    # Its last attempt never finished: the worker was lost. Not run again.
-                    batch.failed += 1
-                    continue
-                event = _load_claimed(db, claimed_id)
-                event_ids.append(event.id)
+                if not waiting:
+                    if claimed_total >= limit:
+                        break
+                    events, abandoned, bulk, exhausted = _claim_some(
+                        db, limit - claimed_total, bulk, claim_size
+                    )
+                    claimed_total += len(events) + abandoned
+                    # An abandoned event (its last attempt never finished: the worker was lost)
+                    # was already failed by its claim and is not run again.
+                    batch.failed += abandoned
+                    waiting.extend(events)
+                    event_ids.extend(ev.id for ev in events)
+                    if exhausted:
+                        break  # nothing left that other workers are not holding
+                    if not events:
+                        continue
+                event = waiting.popleft()
                 outcome = _process_one(db, event)
                 _notify(on_event, "on_event")
                 setattr(batch, outcome, getattr(batch, outcome) + 1)
                 if outcome == "processed":
                     key = (event_day(event), event.event_type)
                     counts[key] = counts.get(key, 0) + 1
-            if event_ids:  # abandoned events were already committed by their own claim
+            if waiting:
+                # Stopping: events claimed ahead but not started go back untouched.
+                _release_unstarted(list(waiting))
+                released = True
+            if event_ids or released:  # abandoned events were committed by their own claim
                 flush_daily_stats(db, counts)
                 db.commit()
         except Exception as exc:

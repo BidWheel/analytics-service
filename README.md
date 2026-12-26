@@ -113,10 +113,49 @@ curl -H "X-API-Key: $API_KEY" "localhost:8000/reports/daily?date_from=2026-12-01
 `POST /events` stores events as `pending`. The worker command picks them up (oldest first),
 runs the processor registered for the event type (if any), increments
 `daily_event_stats` (bucketed by UTC day of `occurred_at`) and sets the status to `processed`.
-Rows are claimed one at a time with a single atomic statement
+Rows are claimed with atomic statements
 (`UPDATE ... WHERE id = (SELECT ... ORDER BY received_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)`),
-so several workers can run in parallel: each one gets a different event and a worker never waits
+so several workers can run in parallel: each one gets different events and a worker never waits
 for a row another worker is claiming (there is no shared candidate list to compete over).
+
+**Hybrid claiming** keeps the cost of the attempt guarantee low (see "Poison events" below):
+- Fresh events (`attempts = 0`) are claimed in groups of `EVENT_CLAIM_BATCH_SIZE` (default 10,
+  `--claim-batch-size`) with one statement and one commit; the whole group is charged its first
+  attempt and leased together. The worker locks the group's rows right away, so a live worker's
+  events are protected from other workers as before.
+- An event that already has an unfinished attempt (a retry, or one left by a crashed worker) is
+  never grouped: it is claimed alone. So if a group of fresh events hangs or kills a worker, they
+  are retried one by one afterwards and the event that really hangs is isolated; the others only
+  lose one attempt of their budget. The worker starts every batch with a single claim (strict queue
+  order, so due retries are not starved by fresh events) and switches to groups once the queue head
+  is a fresh event.
+- Claim transactions use `synchronous_commit = off` (`EVENT_CLAIM_ASYNC_COMMIT`, default on): no
+  wait for the WAL flush per claim. A claim survives the death of a worker; only a crash of
+  PostgreSQL itself can lose the last claims, and then those events are simply processed again.
+- On a graceful stop, events claimed ahead but not started are handed back untouched
+  (`attempts = 0`, no lease).
+
+Measured with `scripts/bench_workers.py` (real worker processes, 3000 events, PostgreSQL 16 in
+Docker on a laptop; every run verified: each event processed once, statistics exact):
+
+| workers | claim batch | commit | events/s |
+|---|---|---|---|
+| 1 | 1 (old behaviour) | sync | 76 |
+| 1 | 1 | async | 78 |
+| 1 | 10 | async | 216 |
+| 1 | 50 | async | 257 |
+| 4 | 1 (old behaviour) | sync | 246 |
+| 4 | 1 | async | 250 |
+| 4 | 10 | async | 723 |
+| 4 | 50 | async | 834 |
+
+Grouping is what pays off (about 3x); `synchronous_commit = off` helped only 3-5% here, more on
+slower disks. Workers scale almost linearly (4 workers: 3.3x) and share the work evenly. Numbers
+depend heavily on hardware: run the script against your own database:
+```bash
+python scripts/bench_workers.py --events 5000 --workers 1 4   # uses its own DB analytics_bench
+```
+A larger `EVENT_CLAIM_BATCH_SIZE` means more events lose an attempt when a worker crashes.
 
 Stats are aggregated per batch: the worker counts the processed events of a batch in memory and
 writes one upsert per `(day, event_type)` key, in sorted key order, in the same transaction as the
@@ -179,6 +218,7 @@ curl -X POST localhost:8000/events/<id>/retry -H "X-API-Key: $API_KEY"   # 200 i
 flask --app wsgi process-events                  # process all pending events and exit (cron)
 flask --app wsgi process-events --watch          # long-running worker, polls every 5s
 flask --app wsgi process-events --batch-size 500 --limit 10000 --interval 2
+flask --app wsgi process-events --claim-batch-size 50   # fresh events claimed 50 at a time
 ```
 
 ## Linting
