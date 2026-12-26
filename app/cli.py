@@ -16,10 +16,12 @@ from app.services.event_processing import process_pending_events, requeue_failed
 logger = logging.getLogger(__name__)
 
 
-def _run_once(batch_size: int, limit: int | None):
+def _run_once(batch_size: int, limit: int | None, on_batch=None):
     db = SessionLocal()
     try:
-        return process_pending_events(db, batch_size=batch_size, max_events=limit)
+        return process_pending_events(
+            db, batch_size=batch_size, max_events=limit, on_batch=on_batch
+        )
     except Exception:
         db.rollback()
         raise
@@ -61,7 +63,8 @@ def register_cli(app: Flask) -> None:
         while not stop.is_set():
             _touch_heartbeat()
             try:
-                result = _run_once(batch_size, limit)
+                # Touch after every batch too: one run over a long queue can outlast --max-age.
+                result = _run_once(batch_size, limit, on_batch=_touch_heartbeat)
             except Exception:
                 logger.exception("Event worker iteration failed")
             else:
@@ -76,7 +79,8 @@ def register_cli(app: Flask) -> None:
     def worker_health(max_age):
         """Exit 0 if the --watch worker made progress recently, 1 otherwise (for healthchecks).
 
-        The heartbeat is written on every loop iteration, including failed ones, so this checks
+        The heartbeat is written on every loop iteration (and after every processed batch),
+        including failed ones, so this checks
         that the loop is not stuck or dead, not that the database is reachable.
         """
         path = Path(get_settings().worker_heartbeat_file)

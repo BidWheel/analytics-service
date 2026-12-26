@@ -220,6 +220,57 @@ def test_concurrent_workers_do_not_deadlock_or_lose_counts(database, make_event)
     assert stats == {(date(2026, 12, 25), t): per_type for t in types}
 
 
+def test_on_batch_is_called_after_every_batch(db_session, make_event):
+    for i in range(5):
+        make_event(offset=i)
+    calls = []
+
+    result = process_pending_events(db_session, batch_size=2, on_batch=lambda: calls.append(1))
+
+    assert result.processed == 5
+    assert len(calls) == 3  # batches of 2 + 2 + 1
+
+
+def test_on_batch_is_called_after_a_rolled_back_batch(db_session, make_event, monkeypatch):
+    make_event()
+
+    def boom(db, counts):
+        raise RuntimeError("stats down")
+
+    monkeypatch.setattr(event_processing, "flush_daily_stats", boom)
+    calls = []
+
+    process_pending_events(db_session, on_batch=lambda: calls.append(1))
+
+    assert len(calls) == 1
+
+
+def test_on_batch_failure_does_not_stop_processing(db_session, make_event):
+    ids = [make_event(offset=i) for i in range(3)]
+
+    def broken():
+        raise RuntimeError("cannot touch heartbeat")
+
+    result = process_pending_events(db_session, batch_size=1, on_batch=broken)
+
+    assert result.processed == 3
+    assert all(_status(db_session, i) == EventStatus.processed for i in ids)
+
+
+def test_worker_run_updates_heartbeat_after_every_batch(db_session, make_event, monkeypatch):
+    from app import cli
+
+    for i in range(3):
+        make_event(offset=i)
+    touches = []
+    monkeypatch.setattr(cli, "_touch_heartbeat", lambda: touches.append(1))
+
+    result = cli._run_once(1, None, on_batch=cli._touch_heartbeat)
+
+    assert result.processed == 3
+    assert len(touches) == 3
+
+
 def test_cli_processes_events(app, db_session, make_event):
     make_event()
     make_event()

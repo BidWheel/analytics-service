@@ -195,7 +195,8 @@ because restarting a healthy API does not fix a database outage. Point load-bala
 orchestrator **readiness** probes at `/health/ready` and **liveness** probes at `/health/live`.
 
 The `worker` service has a healthcheck too: the `--watch` loop touches a heartbeat file
-(`WORKER_HEARTBEAT_FILE`, default `/tmp/worker-heartbeat`) on every iteration, and
+(`WORKER_HEARTBEAT_FILE`, default `/tmp/worker-heartbeat`) on every iteration and after every
+processed batch (so a long run over a big queue is not mistaken for a hang), and
 `flask --app wsgi worker-health --max-age 60` exits `1` if it is missing or older than that.
 It detects a hung or dead loop, not a database outage (failing iterations still count).
 

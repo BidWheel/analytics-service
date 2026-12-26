@@ -15,6 +15,7 @@ Errors that cannot succeed on a retry (``PermanentError`` raised by a processor,
 import json
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
@@ -265,7 +266,10 @@ def _record_batch_failure(
 
 
 def process_pending_events(
-    db: Session, batch_size: int = 100, max_events: int | None = None
+    db: Session,
+    batch_size: int = 100,
+    max_events: int | None = None,
+    on_batch: Callable[[], None] | None = None,
 ) -> ProcessingResult:
     """Process pending events, oldest first, until none are left (or ``max_events`` is hit).
 
@@ -279,6 +283,10 @@ def process_pending_events(
     concurrent workers. If writing a batch fails, it is rolled back as a whole and each of its
     events is charged one attempt (see ``_record_batch_failure``), so such failures are
     bounded by ``EVENT_MAX_ATTEMPTS`` and backoff like any other.
+
+    ``on_batch`` is called after every batch (successful or not), so a caller can report progress
+    (e.g. a worker heartbeat) during a long run. Its errors are logged and never interrupt the
+    processing.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
@@ -324,6 +332,11 @@ def process_pending_events(
         result.processed += batch.processed
         result.retried += batch.retried
         result.failed += batch.failed
+        if on_batch is not None:
+            try:
+                on_batch()
+            except Exception:
+                logger.warning("on_batch callback failed", exc_info=True)
     if result.total:
         logger.info(
             "Processed events: ok=%d retry_scheduled=%d failed=%d",
