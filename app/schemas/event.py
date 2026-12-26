@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from datetime import datetime
 
@@ -8,6 +9,15 @@ from app.core.config import get_settings
 from app.models import EventStatus
 
 MAX_FIELD_LENGTH = 100  # matches the String(100) columns
+_ERROR_TYPE_RE = re.compile(r"^[A-Za-z_][\w.]*$")
+
+
+def error_type_of(last_error: str | None) -> str | None:
+    """Exception class name from a stored ``ExcType: message`` string; never the message."""
+    if not last_error:
+        return None
+    name = last_error.split(":", 1)[0].strip()
+    return name if _ERROR_TYPE_RE.match(name) else "Error"
 
 
 class EventCreate(BaseModel):
@@ -45,5 +55,12 @@ class EventRead(BaseModel):
     received_at: datetime
     status: EventStatus
     attempts: int
-    last_error: str | None
+    # Only the exception class name is exposed. The message (SQL, parameters, paths, ...) stays
+    # in the database (`events.last_error`) and the logs, never in API responses.
+    last_error_type: str | None = Field(default=None, validation_alias="last_error")
     next_retry_at: datetime | None
+
+    @field_validator("last_error_type", mode="before")
+    @classmethod
+    def hide_error_message(cls, value: str | None) -> str | None:
+        return error_type_of(value)

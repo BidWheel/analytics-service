@@ -248,7 +248,7 @@ def test_cli_process_events_reports_retries(app, db_session, make_event):
     assert "processed=0 retried=1 failed=0" in result.output
 
 
-def test_api_exposes_attempts_and_last_error(client, db_session, make_event):
+def test_api_exposes_attempts_and_error_type(client, db_session, make_event):
     event_processing.register_processor("flaky", Flaky(failures=99))
     event_id = make_event()
     process_pending_events(db_session)
@@ -256,8 +256,43 @@ def test_api_exposes_attempts_and_last_error(client, db_session, make_event):
     body = client.get(f"/events/{event_id}").get_json()
 
     assert body["attempts"] == 1
-    assert body["last_error"] == "RuntimeError: boom"
+    assert body["last_error_type"] == "RuntimeError"
     assert body["next_retry_at"]
+
+
+def test_api_never_leaks_error_message(client, db_session, make_event):
+    secret = "SELECT * FROM events WHERE token='s3cr3t' host=10.0.0.5"
+    event_id = make_event()
+    db_session.execute(
+        update(Event).where(Event.id == event_id).values(last_error=f"OperationalError: {secret}")
+    )
+    db_session.commit()
+
+    single = client.get(f"/events/{event_id}")
+    listing = client.get("/events")
+
+    for response in (single, listing):
+        assert response.status_code == 200
+        assert "s3cr3t" not in response.get_data(as_text=True)
+        assert "10.0.0.5" not in response.get_data(as_text=True)
+    item = listing.get_json()["items"][0]
+    assert item["last_error_type"] == "OperationalError"
+    assert "last_error" not in item
+    # the full text is still available to operators in the database
+    assert secret in _get(db_session, event_id).last_error
+
+
+@pytest.mark.parametrize("stored, expected", [
+    (None, None),
+    ("", None),
+    ("RuntimeError: boom", "RuntimeError"),
+    ("sqlalchemy.exc.OperationalError: x: y", "sqlalchemy.exc.OperationalError"),
+    ("just some free text with spaces: x", "Error"),
+])
+def test_error_type_of(stored, expected):
+    from app.schemas.event import error_type_of
+
+    assert error_type_of(stored) == expected
 
 
 def test_api_retry_failed_event(client, db_session, make_event):

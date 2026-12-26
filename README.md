@@ -93,7 +93,12 @@ Rows are claimed with `FOR UPDATE SKIP LOCKED`, so several workers can run in pa
 
 ### Retries and error accounting
 Every attempt is recorded on the event: `attempts`, `last_error` (`ExcType: message`, truncated
-to 2000 chars), `last_attempt_at` and `next_retry_at` (all returned by `GET /events`).
+to 2000 chars), `last_attempt_at` and `next_retry_at`.
+
+The API returns `attempts`, `last_error_type` (only the exception class name, e.g.
+`OperationalError`) and `next_retry_at`. The error **message** can contain SQL, parameters, hosts
+or paths, so it is never exposed by the API: read `events.last_error` in the database or the
+application logs instead.
 - A failed attempt rolls back its changes; the event stays `pending` and is retried after an
   exponential backoff: `EVENT_RETRY_BASE_DELAY_SECONDS * 2^(attempt-1)`, capped at
   `EVENT_RETRY_MAX_DELAY_SECONDS` (defaults: 30s, 1h). The worker skips events until due.
