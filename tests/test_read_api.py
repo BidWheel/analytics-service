@@ -253,8 +253,9 @@ def test_daily_report_invalid_params_return_422(client, query):
 
 
 def test_end_to_end_ingest_process_report(app, client, valid_event):
-    for _ in range(3):
-        assert client.post("/events", json=valid_event).status_code == 201
+    for i in range(3):
+        body = {**valid_event, "payload": {"i": i}}
+        assert client.post("/events", json=body).status_code == 201
 
     assert client.get("/events?status=pending").get_json()["pagination"]["total"] == 3
     assert client.get("/reports/daily").get_json()["items"] == []

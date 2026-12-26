@@ -54,11 +54,11 @@ def test_create_event_optional_fields_default(client):
     assert body["payload"] == {}
 
 
-def test_create_event_generates_unique_ids(client, db_session, valid_event):
+def test_create_event_generates_unique_ids_for_different_events(client, db_session, valid_event):
     first = client.post("/events", json=valid_event).get_json()["id"]
-    second = client.post("/events", json=valid_event).get_json()["id"]
+    second = client.post("/events", json={**valid_event, "payload": {"url": "/other"}})
 
-    assert first != second
+    assert first != second.get_json()["id"]
     assert _count(db_session) == 2
 
 

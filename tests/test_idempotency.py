@@ -54,13 +54,54 @@ def test_same_event_id_with_different_content_conflicts(client, valid_event, db_
     assert _count_events(db_session) == 1
 
 
-def test_events_without_event_id_are_never_deduplicated(client, valid_event, db_session):
+def test_identical_events_without_event_id_are_deduplicated(client, valid_event, db_session):
     first = client.post("/events", json=valid_event)
     second = client.post("/events", json=valid_event)
 
-    assert first.status_code == second.status_code == 201
-    assert first.get_json()["id"] != second.get_json()["id"]
-    assert _count_events(db_session) == 2
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert first.get_json()["id"] == second.get_json()["id"]
+    assert _count_events(db_session) == 1
+
+
+def test_deduplication_without_event_id_ignores_key_order_and_timezone(client, valid_event):
+    first = client.post("/events", json={**valid_event, "payload": {"a": 1, "b": 2}})
+    reordered = {
+        **valid_event,
+        "payload": {"b": 2, "a": 1},
+        "occurred_at": "2026-12-25T12:00:00+02:00",
+    }
+    second = client.post("/events", json=reordered)
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert first.get_json()["id"] == second.get_json()["id"]
+
+
+def test_events_without_event_id_that_differ_are_stored_separately(client, valid_event, db_session):
+    variants = [
+        {},
+        {"payload": {"url": "/other"}},
+        {"user_id": "someone-else"},
+        {"occurred_at": "2026-12-25T10:00:01Z"},
+        {"event_type": "click"},
+    ]
+    for change in variants:
+        assert client.post("/events", json={**valid_event, **change}).status_code == 201
+
+    assert _count_events(db_session) == len(variants)
+
+
+def test_concurrent_retries_without_event_id_create_a_single_event(app, valid_event, db_session):
+    def send(_):
+        client = app.test_client()
+        client.environ_base["HTTP_X_API_KEY"] = "test-api-key"
+        return client.post("/events", json=valid_event).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(send, range(8)))
+
+    assert statuses.count(201) == 1
+    assert statuses.count(200) == 7
+    assert _count_events(db_session) == 1
 
 
 def test_different_event_ids_are_stored_separately(client, valid_event, db_session):

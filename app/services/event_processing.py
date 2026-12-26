@@ -12,7 +12,9 @@ re-queued with ``requeue_failed_events``.
 Errors that cannot succeed on a retry (``PermanentError`` raised by a processor, or a database
 ``DataError``/``IntegrityError``) skip the backoff: the event becomes ``failed`` right away.
 """
+import json
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
@@ -57,39 +59,62 @@ def register_processor(event_type: str, processor: EventProcessor) -> None:
 
 _CONTENT_FIELDS = ("event_type", "source", "user_id", "session_id", "payload", "occurred_at")
 
+# Fixed namespace for ids derived from the event content (never change it: it would break
+# deduplication of events that were already stored).
+_CONTENT_ID_NAMESPACE = uuid.UUID("6f1c1e0a-5a3b-4c55-9d0e-3a1f6d2b7c41")
+
+
+def content_event_id(values: dict) -> UUID:
+    """Deterministic id of an event without a client ``event_id``.
+
+    Identical content (type, source, user, session, payload and the instant it occurred) always
+    maps to the same id, so a blind client retry is deduplicated even without an idempotency key.
+    The timestamp is normalised to UTC, so the same instant in another offset is the same event.
+    """
+    canonical = json.dumps(
+        [
+            values["event_type"],
+            values["source"],
+            values["user_id"],
+            values["session_id"],
+            values["payload"],
+            values["occurred_at"].astimezone(timezone.utc).isoformat(),
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return uuid.uuid5(_CONTENT_ID_NAMESPACE, canonical)
+
 
 def ingest_event(db: Session, data: EventCreate) -> tuple[Event, bool]:
     """Store a raw event with status=pending; processing happens separately.
 
-    Returns ``(event, created)``. Ingestion is idempotent when the client supplies ``event_id``:
-    the insert is ``ON CONFLICT DO NOTHING`` on the primary key, so a retry (even a concurrent
-    one) never creates a duplicate and returns the stored event with ``created=False``.
-    Reusing an ``event_id`` with different content raises ``ConflictError``.
+    Returns ``(event, created)``. Ingestion is always idempotent: the id is the client's
+    ``event_id`` or, when it is absent, a deterministic id derived from the event content
+    (``content_event_id``). The insert is ``ON CONFLICT DO NOTHING`` on the primary key, so a
+    retry (even a concurrent one) never creates a duplicate and returns the stored event with
+    ``created=False``. Reusing an ``event_id`` with different content raises ``ConflictError``.
     """
     values = data.model_dump(exclude={"event_id"})
-    if data.event_id is None:
-        event = Event(**values)
-        db.add(event)
-        db.commit()
-        logger.info("Event stored id=%s type=%s", event.id, event.event_type)
-        return event, True
+    event_id = data.event_id or content_event_id(values)
 
     stmt = (
         insert(Event)
-        .values(id=data.event_id, **values)
+        .values(id=event_id, **values)
         .on_conflict_do_nothing(index_elements=[Event.id])
         .returning(Event.id)
     )
     inserted = db.execute(stmt).scalar_one_or_none() is not None
     db.commit()
-    event = db.get(Event, data.event_id)
+    event = db.get(Event, event_id)
     if inserted:
         logger.info("Event stored id=%s type=%s", event.id, event.event_type)
         return event, True
 
     if any(getattr(event, f) != values[f] for f in _CONTENT_FIELDS):
         raise ConflictError(
-            f"Event {data.event_id} already exists with different content"
+            f"Event {event_id} already exists with different content"
         )
     logger.info("Duplicate event ignored id=%s", event.id)
     return event, False

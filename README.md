@@ -42,7 +42,7 @@ empty, every protected request is rejected (fail closed). Generate a key with
 
 | field | rules |
 |---|---|
-| `event_id` | optional UUID, the idempotency key (see below) |
+| `event_id` | optional UUID, the idempotency key (derived from the content if omitted, see below) |
 | `event_type`, `source` | required, 1-100 chars |
 | `user_id`, `session_id` | optional, 1-100 chars |
 | `payload` | optional JSON object, at most `MAX_PAYLOAD_BYTES` (default 65536) when serialized as UTF-8 |
@@ -62,7 +62,11 @@ duplicate or double-counts in reports.
 - retry with the same `event_id` and the same content: `200` with the already stored event;
 - same `event_id` but different content: `409` (`conflict`), nothing is changed.
 
-Without `event_id` the server generates the id and every request creates a new event.
+Without `event_id` the server derives the id from the event content (`event_type`, `source`,
+`user_id`, `session_id`, `payload` and the instant `occurred_at`, normalised to UTC), so a blind
+retry of an identical event is still deduplicated (`200` with the stored event). Two events are
+different only if at least one of these fields differs, so if you really need to store two
+identical events, send a distinct `event_id` for each.
 
 ## Reading data
 All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)
