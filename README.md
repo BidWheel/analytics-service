@@ -157,7 +157,14 @@ cp .env.example .env
 docker compose up --build
 ```
 Compose runs a one-off `migrate` service (`alembic upgrade head`) first; `api` and `worker`
-start only after it completes successfully. The `worker` service runs `process-events --watch`.
+start only after it completes successfully. The `worker` service runs `process-events --watch`;
+it needs only the database and the migrations, not the `api`.
+
+The image has a `HEALTHCHECK` (`GET /health`). Gunicorn is configured in `gunicorn.conf.py`;
+tune it with environment variables: `WEB_CONCURRENCY` (workers, default 2), `GUNICORN_THREADS`
+(2), `GUNICORN_TIMEOUT` (30 s), `GUNICORN_GRACEFUL_TIMEOUT` (30 s), `GUNICORN_KEEPALIVE` (5 s),
+`GUNICORN_MAX_REQUESTS` (1000, +`GUNICORN_MAX_REQUESTS_JITTER` 100) and `GUNICORN_BIND`.
+Access and error logs go to stdout/stderr.
 
 ## Migrations
 The application image does **not** run migrations on start: with several replicas that would

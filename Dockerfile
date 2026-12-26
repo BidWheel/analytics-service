@@ -13,4 +13,7 @@ USER appuser
 EXPOSE 8000
 # Migrations are NOT run here: apply them as a separate deploy step (`alembic upgrade head`),
 # see the `migrate` service in docker-compose.yml and the README.
-CMD ["gunicorn", "-b", "0.0.0.0:8000", "wsgi:app"]
+# Gunicorn settings (workers, timeout, ...) live in gunicorn.conf.py and can be set via env vars.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD python -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)" || exit 1
+CMD ["gunicorn", "wsgi:app"]
