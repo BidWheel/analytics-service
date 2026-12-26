@@ -1,11 +1,15 @@
 """Flask CLI commands (``flask --app wsgi <command>``)."""
 import logging
 import signal
+import sys
 import threading
+import time
+from pathlib import Path
 
 import click
 from flask import Flask
 
+from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.event_processing import process_pending_events, requeue_failed_events
 
@@ -21,6 +25,14 @@ def _run_once(batch_size: int, limit: int | None):
         raise
     finally:
         SessionLocal.remove()
+
+
+def _touch_heartbeat() -> None:
+    """Record that the worker loop is alive (checked by ``worker-health``)."""
+    try:
+        Path(get_settings().worker_heartbeat_file).touch()
+    except OSError:
+        logger.warning("Cannot update the worker heartbeat file", exc_info=True)
 
 
 def register_cli(app: Flask) -> None:
@@ -47,6 +59,7 @@ def register_cli(app: Flask) -> None:
             signal.signal(sig, lambda *_: stop.set())
         logger.info("Event worker started (interval=%ss, batch_size=%s)", interval, batch_size)
         while not stop.is_set():
+            _touch_heartbeat()
             try:
                 result = _run_once(batch_size, limit)
             except Exception:
@@ -56,6 +69,26 @@ def register_cli(app: Flask) -> None:
                     continue  # there may be more work: poll again immediately
             stop.wait(interval)
         logger.info("Event worker stopped")
+
+    @app.cli.command("worker-health")
+    @click.option("--max-age", default=60.0, show_default=True, type=click.FloatRange(min=1),
+                  help="Seconds since the last heartbeat after which the worker is unhealthy.")
+    def worker_health(max_age):
+        """Exit 0 if the --watch worker made progress recently, 1 otherwise (for healthchecks).
+
+        The heartbeat is written on every loop iteration, including failed ones, so this checks
+        that the loop is not stuck or dead, not that the database is reachable.
+        """
+        path = Path(get_settings().worker_heartbeat_file)
+        try:
+            age = time.time() - path.stat().st_mtime
+        except OSError:
+            click.echo("unhealthy: no heartbeat")
+            sys.exit(1)
+        if age > max_age:
+            click.echo(f"unhealthy: last heartbeat {age:.0f}s ago")
+            sys.exit(1)
+        click.echo(f"healthy: last heartbeat {age:.0f}s ago")
 
     @app.cli.command("retry-failed")
     @click.option("--event-id", "event_ids", multiple=True, type=click.UUID,

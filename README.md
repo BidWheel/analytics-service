@@ -27,11 +27,24 @@ cp .env.example .env
 alembic upgrade head
 flask --app wsgi run --debug --port 8000
 ```
-Health: `GET /health` · Ingest: `POST /events` · Read: `GET /events`, `GET /events/<id>` ·
-Report: `GET /reports/daily`
+Health: `GET /health/live`, `GET /health/ready` (alias `GET /health`) · Ingest: `POST /events` ·
+Read: `GET /events`, `GET /events/<id>` · Report: `GET /reports/daily`
+
+## API changes for consumers
+Behaviour that differs from earlier versions; clients must be updated:
+- `X-API-Key` is required for `/events` and `/reports`; `occurred_at` must carry a timezone;
+  unknown fields in `POST /events` are rejected with `422`.
+- **`last_error` was removed** from the event representation (`GET /events`, `GET /events/<id>`,
+  `POST /events/<id>/retry`); use **`last_error_type`** (exception class name only).
+- **A repeated `POST /events` returns `200`, not `201`**, with the already stored event (also for
+  events sent without `event_id`, see below). Only the first, new event gives `201`. Treat both as
+  success. A reused `event_id` with different content gives `409`.
+- `POST /events/<id>/retry` is idempotent: `200` for `failed` and already `pending` events, `409`
+  for `processed`.
+- `process-events` prints an extra `retried=N`; events that used to fail at once are now retried.
 
 ## Authentication
-`/events` and `/reports` require an API key in the `X-API-Key` header (`/health` is public).
+`/events` and `/reports` require an API key in the `X-API-Key` header (`/health*` is public).
 Keys are configured with `API_KEYS` (comma-separated, so keys can be rotated without downtime).
 A missing/invalid key gives `401` (`unauthorized`) in the common error format. If `API_KEYS` is
 empty, every protected request is rejected (fail closed). Generate a key with
@@ -68,6 +81,13 @@ retry of an identical event is still deduplicated (`200` with the stored event).
 different only if at least one of these fields differs, so if you really need to store two
 identical events, send a distinct `event_id` for each.
 
+Limitations of the content-based deduplication:
+- It can merge two genuinely different events that agree on all fields down to the microsecond of
+  `occurred_at` (unlikely for clicks and the like, but possible). Only a client-generated
+  `event_id` is a reliable guarantee; **send one whenever events can be identical**.
+- The two modes are independent: an event sent with `event_id` and the same event sent without
+  it get different ids and are **stored twice**. Pick one mode per event source and keep to it.
+
 ## Reading data
 All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)
 and return `{"items": [...], "pagination": {"page", "page_size", "total", "pages"}}`.
@@ -99,6 +119,12 @@ Stats are aggregated per batch: the worker counts the processed events of a batc
 writes one upsert per `(day, event_type)` key, in sorted key order, in the same transaction as the
 status updates. Every worker locks the `daily_event_stats` rows in the same order, so concurrent
 workers wait for each other briefly instead of deadlocking, and a batch touches each row once.
+
+If writing a batch fails (statistics upsert or commit), the whole batch is rolled back so that
+statuses and counters never disagree. Each event of that batch is then charged one attempt in a
+new transaction (`attempts`, `last_error`, backoff), exactly like any other failed attempt, so a
+persistent failure ends in `failed` after `EVENT_MAX_ATTEMPTS` instead of looping forever. Every
+rollback is logged (`Batch rolled back (N events, failure #K in this run)`).
 
 ### Retries and error accounting
 Every attempt is recorded on the event: `attempts`, `last_error` (`ExcType: message`, truncated
@@ -160,7 +186,18 @@ Compose runs a one-off `migrate` service (`alembic upgrade head`) first; `api` a
 start only after it completes successfully. The `worker` service runs `process-events --watch`;
 it needs only the database and the migrations, not the `api`.
 
-The image has a `HEALTHCHECK` (`GET /health`). Gunicorn is configured in `gunicorn.conf.py`;
+Health endpoints: `GET /health/live` (liveness, never touches the database) and
+`GET /health/ready` (readiness, runs `SELECT 1`, `503` when the database is unavailable);
+`GET /health` is kept as an alias of `/health/ready`. The image `HEALTHCHECK` uses `/health/live`,
+because restarting a healthy API does not fix a database outage. Point load-balancer or
+orchestrator **readiness** probes at `/health/ready` and **liveness** probes at `/health/live`.
+
+The `worker` service has a healthcheck too: the `--watch` loop touches a heartbeat file
+(`WORKER_HEARTBEAT_FILE`, default `/tmp/worker-heartbeat`) on every iteration, and
+`flask --app wsgi worker-health --max-age 60` exits `1` if it is missing or older than that.
+It detects a hung or dead loop, not a database outage (failing iterations still count).
+
+Gunicorn is configured in `gunicorn.conf.py`;
 tune it with environment variables: `WEB_CONCURRENCY` (workers, default 2), `GUNICORN_THREADS`
 (2), `GUNICORN_TIMEOUT` (30 s), `GUNICORN_GRACEFUL_TIMEOUT` (30 s), `GUNICORN_KEEPALIVE` (5 s),
 `GUNICORN_MAX_REQUESTS` (1000, +`GUNICORN_MAX_REQUESTS_JITTER` 100) and `GUNICORN_BIND`.

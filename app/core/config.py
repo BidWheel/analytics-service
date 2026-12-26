@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     event_max_attempts: int = 5
     event_retry_base_delay_seconds: float = 30.0
     event_retry_max_delay_seconds: float = 3600.0
+    # File the `process-events --watch` worker touches on every loop; used by its healthcheck.
+    worker_heartbeat_file: str = "/tmp/worker-heartbeat"
 
     @property
     def api_key_list(self) -> list[str]:

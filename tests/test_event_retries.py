@@ -423,3 +423,53 @@ def test_api_retry_requires_api_key(anon_client, make_event):
     event_id = make_event(status=EventStatus.failed)
 
     assert anon_client.post(f"/events/{event_id}/retry").status_code == 401
+
+
+@pytest.fixture
+def broken_stats(monkeypatch):
+    """The daily statistics write of every batch fails (e.g. a persistent database problem)."""
+    calls = []
+
+    def boom(db, counts):
+        calls.append(dict(counts))
+        raise OperationalError("stmt", {}, Exception("stats table unavailable"))
+
+    monkeypatch.setattr(event_processing, "flush_daily_stats", boom)
+    return calls
+
+
+def test_stats_write_failure_rolls_back_batch_and_charges_an_attempt(
+    db_session, make_event, broken_stats, caplog
+):
+    ids = [make_event(), make_event()]
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.retried, result.failed) == (0, 2, 0)
+    assert len(broken_stats) == 1  # not retried in a tight loop: the events are backing off
+    for event_id in ids:
+        event = _get(db_session, event_id)
+        assert event.status == EventStatus.pending
+        assert event.attempts == 1
+        assert event.last_error.startswith("OperationalError")
+        assert event.next_retry_at is not None
+    assert _stats(db_session) == {}
+    assert "Batch rolled back (2 events, failure #1 in this run)" in caplog.text
+
+
+def test_persistent_stats_failure_ends_in_failed_after_max_attempts(
+    db_session, make_event, broken_stats
+):
+    event_id = make_event()
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if attempt > 1:
+            _make_due(db_session, event_id)
+        process_pending_events(db_session)
+        assert _get(db_session, event_id).attempts == attempt
+
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.failed
+    assert event.next_retry_at is None
+    assert process_pending_events(db_session).total == 0
+    assert len(broken_stats) == MAX_ATTEMPTS  # bounded, not an endless loop

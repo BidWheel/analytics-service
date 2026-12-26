@@ -204,25 +204,58 @@ def _process_one(db: Session, event: Event) -> str:
     except Exception as exc:
         # The savepoint rolled back: neither the stats nor the status change were kept.
         logger.exception("Event processing failed id=%s type=%s", event.id, event.event_type)
-        event.attempts += 1
-        event.last_attempt_at = now
-        event.last_error = _format_error(exc)
-        permanent = isinstance(exc, PERMANENT_ERRORS)
-        if permanent or event.attempts >= get_settings().event_max_attempts:
-            event.status = EventStatus.failed
-            event.next_retry_at = None
-            logger.error(
-                "Event failed (%s) after %d attempt(s) id=%s",
-                "permanent error" if permanent else "attempts exhausted", event.attempts, event.id,
-            )
-            return "failed"
-        event.next_retry_at = now + retry_delay(event.attempts)
-        logger.warning(
-            "Event retry scheduled id=%s attempt=%d at=%s",
-            event.id, event.attempts, event.next_retry_at.isoformat(),
-        )
-        return "retried"
+        return _record_failure(event, exc, now)
     return "processed"
+
+
+def _record_failure(event: Event, exc: BaseException, now: datetime) -> str:
+    """Account for a failed attempt: count it and either schedule a retry or give up.
+
+    Returns ``"retried"`` or ``"failed"``.
+    """
+    event.attempts += 1
+    event.last_attempt_at = now
+    event.last_error = _format_error(exc)
+    permanent = isinstance(exc, PERMANENT_ERRORS)
+    if permanent or event.attempts >= get_settings().event_max_attempts:
+        event.status = EventStatus.failed
+        event.next_retry_at = None
+        logger.error(
+            "Event failed (%s) after %d attempt(s) id=%s",
+            "permanent error" if permanent else "attempts exhausted", event.attempts, event.id,
+        )
+        return "failed"
+    event.next_retry_at = now + retry_delay(event.attempts)
+    logger.warning(
+        "Event retry scheduled id=%s attempt=%d at=%s",
+        event.id, event.attempts, event.next_retry_at.isoformat(),
+    )
+    return "retried"
+
+
+def _record_batch_failure(
+    db: Session, event_ids: list[UUID], exc: BaseException
+) -> ProcessingResult:
+    """Account for a batch whose transaction (stats write or commit) failed and was rolled back.
+
+    Without this the events would stay ``pending`` with no attempt counted and be picked up
+    again at once, forever. Here every event of the batch is charged one attempt in a new
+    transaction, so it is retried with backoff and finally marked ``failed``. Rows that another
+    worker holds are skipped.
+    """
+    now = datetime.now(timezone.utc)
+    events = db.scalars(
+        select(Event)
+        .where(Event.id.in_(event_ids), Event.status == EventStatus.pending)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    result = ProcessingResult()
+    for event in events:
+        outcome = _record_failure(event, exc, now)
+        setattr(result, outcome, getattr(result, outcome) + 1)
+    db.commit()
+    return result
 
 
 def process_pending_events(
@@ -237,11 +270,14 @@ def process_pending_events(
 
     The daily statistics of a batch are aggregated in memory and written once per
     ``(day, event_type)`` in sorted order, which avoids lock waits and deadlocks between
-    concurrent workers.
+    concurrent workers. If writing a batch fails, it is rolled back as a whole and each of its
+    events is charged one attempt (see ``_record_batch_failure``), so such failures are
+    bounded by ``EVENT_MAX_ATTEMPTS`` and backoff like any other.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
     result = ProcessingResult()
+    batch_failures = 0
     while max_events is None or result.total < max_events:
         limit = batch_size if max_events is None else min(batch_size, max_events - result.total)
         events = db.scalars(
@@ -256,20 +292,32 @@ def process_pending_events(
         ).all()
         if not events:
             break
+        event_ids = [event.id for event in events]
         counts: dict[tuple[date, str], int] = {}
+        batch = ProcessingResult()
         try:
             for event in events:
                 outcome = _process_one(db, event)
-                setattr(result, outcome, getattr(result, outcome) + 1)
+                setattr(batch, outcome, getattr(batch, outcome) + 1)
                 if outcome == "processed":
                     key = (event_day(event), event.event_type)
                     counts[key] = counts.get(key, 0) + 1
             flush_daily_stats(db, counts)
             db.commit()
-        except Exception:
-            # Statuses and stats are committed together or not at all.
+        except Exception as exc:
+            # Statuses and stats are committed together or not at all. The whole batch is rolled
+            # back, so charge each of its events an attempt; otherwise a persistent failure here
+            # would be retried forever without any accounting.
             db.rollback()
-            raise
+            batch_failures += 1
+            logger.exception(
+                "Batch rolled back (%d events, failure #%d in this run)",
+                len(event_ids), batch_failures,
+            )
+            batch = _record_batch_failure(db, event_ids, exc)
+        result.processed += batch.processed
+        result.retried += batch.retried
+        result.failed += batch.failed
     if result.total:
         logger.info(
             "Processed events: ok=%d retry_scheduled=%d failed=%d",
