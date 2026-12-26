@@ -3,11 +3,13 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select, update
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from app.core.config import get_settings
 from app.models import DailyEventStat, Event, EventStatus
 from app.services import event_processing
 from app.services.event_processing import (
+    PermanentError,
     process_pending_events,
     requeue_failed_events,
     retry_delay,
@@ -91,6 +93,53 @@ def test_failed_attempt_is_recorded_and_retry_scheduled(db_session, make_event):
     assert event.last_attempt_at >= before
     assert event.next_retry_at >= before + timedelta(seconds=BASE_DELAY - 1)
     assert _stats(db_session) == {}
+
+
+class Raises:
+    def __init__(self, exc):
+        self.exc = exc
+        self.calls = 0
+
+    def process(self, db, event):
+        self.calls += 1
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [
+    PermanentError("invalid event"),
+    DataError("stmt", {}, Exception("bad data")),
+    IntegrityError("stmt", {}, Exception("violates constraint")),
+])
+def test_permanent_error_fails_immediately(db_session, make_event, exc):
+    processor = Raises(exc)
+    event_processing.register_processor("flaky", processor)
+    event_id = make_event()
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.retried, result.failed) == (0, 0, 1)
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.failed
+    assert event.attempts == 1
+    assert event.next_retry_at is None
+    assert event.last_error.startswith(type(exc).__name__)
+    assert _stats(db_session) == {}
+    assert process_pending_events(db_session).total == 0
+    assert processor.calls == 1
+
+
+def test_transient_error_is_still_retried(db_session, make_event):
+    event_processing.register_processor(
+        "flaky", Raises(OperationalError("stmt", {}, Exception("connection lost")))
+    )
+    event_id = make_event()
+
+    result = process_pending_events(db_session)
+
+    assert (result.processed, result.retried, result.failed) == (0, 1, 0)
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.pending
+    assert event.next_retry_at is not None
 
 
 def test_event_is_not_retried_before_it_is_due(db_session, make_event):

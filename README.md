@@ -104,6 +104,10 @@ application logs instead.
   `EVENT_RETRY_MAX_DELAY_SECONDS` (defaults: 30s, 1h). The worker skips events until due.
 - After `EVENT_MAX_ATTEMPTS` attempts (default 5) the event becomes `failed` and is no longer
   retried automatically. Find them with `GET /events?status=failed`.
+- Permanent errors skip the retries: if a processor raises
+  `app.services.event_processing.PermanentError` (e.g. the event is invalid), or the database
+  raises `DataError`/`IntegrityError`, the event becomes `failed` on the first attempt instead of
+  using up the whole attempt budget. All other exceptions are treated as transient.
 - A successful attempt clears `last_error`; stats are counted only once, on success.
 - Re-queue `failed` events (fresh attempt budget, `last_error` kept until the next attempt):
 ```bash

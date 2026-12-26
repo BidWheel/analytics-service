@@ -8,6 +8,9 @@ A failed attempt is recorded (``attempts``, ``last_error``, ``last_attempt_at``)
 stays ``pending`` with ``next_retry_at`` set (exponential backoff). When ``EVENT_MAX_ATTEMPTS``
 attempts are used up the event becomes ``failed`` and is not retried automatically; it can be
 re-queued with ``requeue_failed_events``.
+
+Errors that cannot succeed on a retry (``PermanentError`` raised by a processor, or a database
+``DataError``/``IntegrityError``) skip the backoff: the event becomes ``failed`` right away.
 """
 import logging
 from dataclasses import dataclass
@@ -17,6 +20,7 @@ from uuid import UUID
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -25,6 +29,17 @@ from app.models import DailyEventStat, Event, EventStatus
 from app.schemas.event import EventCreate
 
 logger = logging.getLogger(__name__)
+
+
+class PermanentError(Exception):
+    """Raised by a processor when retrying is pointless (e.g. the event is invalid).
+
+    The event is marked ``failed`` immediately instead of using up all its attempts.
+    """
+
+
+# Deterministic failures: the same event would fail the same way on every retry.
+PERMANENT_ERRORS: tuple[type[BaseException], ...] = (PermanentError, DataError, IntegrityError)
 
 
 class EventProcessor(Protocol):
@@ -154,10 +169,14 @@ def _process_one(db: Session, event: Event) -> str:
         event.attempts += 1
         event.last_attempt_at = now
         event.last_error = _format_error(exc)
-        if event.attempts >= get_settings().event_max_attempts:
+        permanent = isinstance(exc, PERMANENT_ERRORS)
+        if permanent or event.attempts >= get_settings().event_max_attempts:
             event.status = EventStatus.failed
             event.next_retry_at = None
-            logger.error("Event gave up after %d attempts id=%s", event.attempts, event.id)
+            logger.error(
+                "Event failed (%s) after %d attempt(s) id=%s",
+                "permanent error" if permanent else "attempts exhausted", event.attempts, event.id,
+            )
             return "failed"
         event.next_retry_at = now + retry_delay(event.attempts)
         logger.warning(
