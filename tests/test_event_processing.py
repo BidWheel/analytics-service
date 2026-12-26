@@ -257,7 +257,49 @@ def test_on_batch_failure_does_not_stop_processing(db_session, make_event):
     assert all(_status(db_session, i) == EventStatus.processed for i in ids)
 
 
-def test_worker_run_updates_heartbeat_after_every_batch(db_session, make_event, monkeypatch):
+def test_on_event_is_called_after_every_event_inside_a_batch(db_session, make_event):
+    for i in range(5):
+        make_event(offset=i)
+    events, batches = [], []
+
+    result = process_pending_events(
+        db_session, batch_size=5,
+        on_batch=lambda: batches.append(1), on_event=lambda: events.append(1),
+    )
+
+    assert result.processed == 5
+    assert len(batches) == 1  # a single batch ...
+    assert len(events) == 5  # ... but progress was reported for every event
+
+
+def test_on_event_is_called_for_failing_events_too(db_session, make_event):
+    make_event("boom")
+    make_event("ok", offset=1)
+    event_processing.register_processor("boom", lambda event: 1 / 0)
+    calls = []
+    try:
+        process_pending_events(db_session, on_event=lambda: calls.append(1))
+    finally:
+        event_processing._processors.pop("boom", None)
+
+    assert len(calls) == 2
+
+
+def test_on_event_failure_does_not_stop_processing(db_session, make_event):
+    ids = [make_event(offset=i) for i in range(3)]
+
+    def broken():
+        raise RuntimeError("cannot touch heartbeat")
+
+    result = process_pending_events(db_session, batch_size=3, on_event=broken)
+
+    assert result.processed == 3
+    assert all(_status(db_session, i) == EventStatus.processed for i in ids)
+
+
+def test_worker_run_updates_heartbeat_after_every_event_and_batch(
+    db_session, make_event, monkeypatch
+):
     from app import cli
 
     for i in range(3):
@@ -265,10 +307,10 @@ def test_worker_run_updates_heartbeat_after_every_batch(db_session, make_event, 
     touches = []
     monkeypatch.setattr(cli, "_touch_heartbeat", lambda: touches.append(1))
 
-    result = cli._run_once(1, None, on_batch=cli._touch_heartbeat)
+    result = cli._run_once(3, None, on_batch=cli._touch_heartbeat)
 
     assert result.processed == 3
-    assert len(touches) == 3
+    assert len(touches) == 4  # 3 events + 1 batch, all in a single batch
 
 
 def test_cli_processes_events(app, db_session, make_event):

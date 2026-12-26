@@ -265,11 +265,21 @@ def _record_batch_failure(
     return result
 
 
+def _notify(callback: Callable[[], None] | None, name: str) -> None:
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception:
+        logger.warning("%s callback failed", name, exc_info=True)
+
+
 def process_pending_events(
     db: Session,
     batch_size: int = 100,
     max_events: int | None = None,
     on_batch: Callable[[], None] | None = None,
+    on_event: Callable[[], None] | None = None,
 ) -> ProcessingResult:
     """Process pending events, oldest first, until none are left (or ``max_events`` is hit).
 
@@ -285,8 +295,9 @@ def process_pending_events(
     bounded by ``EVENT_MAX_ATTEMPTS`` and backoff like any other.
 
     ``on_batch`` is called after every batch (successful or not), so a caller can report progress
-    (e.g. a worker heartbeat) during a long run. Its errors are logged and never interrupt the
-    processing.
+    (e.g. a worker heartbeat) during a long run. ``on_event`` is called after every single event,
+    so progress is visible even inside one slow batch (e.g. a slow custom processor). Errors of
+    both callbacks are logged and never interrupt the processing.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
@@ -312,6 +323,7 @@ def process_pending_events(
         try:
             for event in events:
                 outcome = _process_one(db, event)
+                _notify(on_event, "on_event")
                 setattr(batch, outcome, getattr(batch, outcome) + 1)
                 if outcome == "processed":
                     key = (event_day(event), event.event_type)
@@ -332,11 +344,7 @@ def process_pending_events(
         result.processed += batch.processed
         result.retried += batch.retried
         result.failed += batch.failed
-        if on_batch is not None:
-            try:
-                on_batch()
-            except Exception:
-                logger.warning("on_batch callback failed", exc_info=True)
+        _notify(on_batch, "on_batch")
     if result.total:
         logger.info(
             "Processed events: ok=%d retry_scheduled=%d failed=%d",

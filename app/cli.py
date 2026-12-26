@@ -18,10 +18,11 @@ logger = logging.getLogger(__name__)
 
 
 def _run_once(batch_size: int, limit: int | None, on_batch=None):
+    """Run one pass; ``on_batch`` is the progress callback (after every event and batch)."""
     db = SessionLocal()
     try:
         return process_pending_events(
-            db, batch_size=batch_size, max_events=limit, on_batch=on_batch
+            db, batch_size=batch_size, max_events=limit, on_batch=on_batch, on_event=on_batch
         )
     except Exception:
         db.rollback()
@@ -77,7 +78,8 @@ def register_cli(app: Flask) -> None:
             while not stop.is_set():
                 beat()
                 try:
-                    # Beat after every batch too: one run over a long queue can outlast --max-age.
+                    # Beat after every event and batch: a long run or one slow batch can outlast
+                    # --max-age and the watchdog timeout.
                     result = _run_once(batch_size, limit, on_batch=beat)
                 except Exception:
                     logger.exception("Event worker iteration failed")

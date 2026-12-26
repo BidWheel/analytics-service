@@ -196,7 +196,8 @@ orchestrator **readiness** probes at `/health/ready` and **liveness** probes at 
 
 The `worker` service has a healthcheck too: the `--watch` loop touches a heartbeat file
 (`WORKER_HEARTBEAT_FILE`, default `/tmp/worker-heartbeat`) on every iteration and after every
-processed batch (so a long run over a big queue is not mistaken for a hang), and
+processed event and batch (so neither a long run over a big queue nor one slow batch is
+mistaken for a hang), and
 `flask --app wsgi worker-health` exits `1` if it is missing or older than
 `WORKER_HEARTBEAT_MAX_AGE` seconds (default 60; `--max-age` overrides it for a manual run).
 The check lives in one place, `worker_health.py` (standard library only). The compose healthcheck
@@ -213,10 +214,10 @@ healthy. If you change `WORKER_HEARTBEAT_FILE`, keep it on a tmpfs path too.
 (or a container that exited) is started again. Docker Compose only *reports* the `unhealthy`
 status; it does **not** restart a container that is running but unhealthy. So the worker has a
 built-in watchdog (`app/watchdog.py`): a thread that makes the `--watch` process exit with code 1
-if the loop made no progress (no iteration start and no finished batch) for
+if the loop made no progress (no iteration start, no finished event and no finished batch) for
 `WORKER_WATCHDOG_TIMEOUT` seconds (default 300, `0` disables it). `restart: unless-stopped` then
 starts it again, with no orchestrator, helper container or `docker.sock` access. Keep the timeout
-above the duration of your slowest batch (a batch is only counted as progress when it finishes),
+above the duration of your slowest single event (progress is reported after every event),
 and above `WORKER_HEARTBEAT_MAX_AGE`, so the healthcheck reports the problem first. The `api`
 container has no such watchdog: for a hung API use an orchestrator (Kubernetes liveness probes,
 Docker Swarm) or a helper such as `willfarrell/autoheal`.
