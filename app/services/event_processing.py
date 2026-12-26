@@ -9,6 +9,12 @@ stays ``pending`` with ``next_retry_at`` set (exponential backoff). When ``EVENT
 attempts are used up the event becomes ``failed`` and is not retried automatically; it can be
 re-queued with ``requeue_failed_events``.
 
+The attempt is counted *before* the processor runs: right before each event the worker claims it
+in its own committed transaction (``attempts += 1`` and a lease in ``next_retry_at``). If the
+worker is then killed or hangs (e.g. by the watchdog) on that event, the rolled-back batch
+transaction cannot lose the attempt, so such a "poison" event is retried only after the lease and
+ends up ``failed`` after ``EVENT_MAX_ATTEMPTS`` instead of looping forever.
+
 Errors that cannot succeed on a retry (``PermanentError`` raised by a processor, or a database
 ``DataError``/``IntegrityError``) skip the backoff: the event becomes ``failed`` right away.
 """
@@ -21,7 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
@@ -198,7 +204,6 @@ def _process_one(db: Session, event: Event) -> str:
         with db.begin_nested():
             process_event(db, event)
             event.status = EventStatus.processed
-            event.attempts += 1
             event.last_attempt_at = now
             event.next_retry_at = None
             event.last_error = None
@@ -212,14 +217,14 @@ def _process_one(db: Session, event: Event) -> str:
 def _record_failure(
     event: Event, exc: BaseException, now: datetime, batch_error: bool = False
 ) -> str:
-    """Account for a failed attempt: count it and either schedule a retry or give up.
+    """Account for a failed attempt: either schedule a retry or give up.
 
+    The attempt itself was already counted when the event was claimed (``_claim_events``).
     An error of the whole batch (``batch_error=True``) says nothing about this particular event,
     so it is never treated as permanent: the event is retried until attempts are exhausted.
 
     Returns ``"retried"`` or ``"failed"``.
     """
-    event.attempts += 1
     event.last_attempt_at = now
     event.last_error = _format_error(exc)
     permanent = not batch_error and isinstance(exc, PERMANENT_ERRORS)
@@ -265,6 +270,76 @@ def _record_batch_failure(
     return result
 
 
+_DUE = or_(Event.next_retry_at.is_(None), Event.next_retry_at <= func.now())
+
+
+def _claim_event(db: Session, event: Event) -> bool:
+    """Durably start an attempt for one event, right before its processor runs.
+
+    Runs in its own short transaction (a separate connection), so it is committed even if the
+    worker is killed or hangs afterwards: ``attempts += 1`` plus a lease
+    (``next_retry_at = now + lease``) that keeps other workers away. The ``UPDATE`` is atomic and
+    re-checks the conditions, so of several workers only one claims the event. Returns ``False``
+    if the event is no longer claimable (taken by another worker, already handled, ...).
+    Only the event that is about to run is charged: its batch neighbours are untouched.
+    """
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    stmt = (
+        update(Event)
+        .where(
+            Event.id == event.id,
+            Event.status == EventStatus.pending,
+            _DUE,
+            Event.attempts < settings.event_max_attempts,
+        )
+        .values(
+            attempts=Event.attempts + 1,
+            last_attempt_at=now,
+            next_retry_at=now + timedelta(seconds=settings.event_lease_seconds),
+        )
+    )
+    with db.get_bind().begin() as conn:
+        if conn.execute(stmt).rowcount != 1:
+            return False
+    # Reload the committed values and lock the row for the processing transaction.
+    db.refresh(event, with_for_update=True)
+    return True
+
+
+def _abandon_event(db: Session, event: Event) -> bool:
+    """Fail a due ``pending`` event whose attempts are all used up without a recorded outcome.
+
+    That happens when a worker was lost (killed or hung) during the last attempt. The processor
+    is not run again. Returns ``True`` if this call failed the event.
+    """
+    settings = get_settings()
+    stmt = (
+        update(Event)
+        .where(
+            Event.id == event.id,
+            Event.status == EventStatus.pending,
+            _DUE,
+            Event.attempts >= settings.event_max_attempts,
+        )
+        .values(
+            status=EventStatus.failed,
+            next_retry_at=None,
+            last_error=(
+                f"WorkerLost: attempt {event.attempts} never finished "
+                "(the worker died or hung while processing this event)"
+            ),
+        )
+    )
+    with db.get_bind().begin() as conn:
+        done = conn.execute(stmt).rowcount == 1
+    if done:
+        logger.error(
+            "Event abandoned after %d unfinished attempt(s) id=%s", event.attempts, event.id
+        )
+    return done
+
+
 def _notify(callback: Callable[[], None] | None, name: str) -> None:
     if callback is None:
         return
@@ -283,10 +358,12 @@ def process_pending_events(
 ) -> ProcessingResult:
     """Process pending events, oldest first, until none are left (or ``max_events`` is hit).
 
-    Rows are claimed with ``FOR UPDATE SKIP LOCKED`` so several workers can run in parallel
-    without handling the same event twice. Every batch is committed as a unit; a failing
-    event does not affect the others. Events waiting for a retry (``next_retry_at`` in the
-    future) are skipped until due.
+    Each event is claimed individually, right before its processor runs (see ``_claim_event``):
+    an atomic, immediately committed ``UPDATE`` that counts the attempt and leases the event, so
+    several workers can run in parallel without handling the same event twice, and an event whose
+    processor hangs or kills the worker still uses up attempts (its batch neighbours do not).
+    Every batch is committed as a unit; a failing event does not affect the others. Events
+    waiting for a retry or leased (``next_retry_at`` in the future) are skipped until due.
 
     The daily statistics of a batch are aggregated in memory and written once per
     ``(day, event_type)`` in sorted order, which avoids lock waits and deadlocks between
@@ -305,23 +382,27 @@ def process_pending_events(
     batch_failures = 0
     while max_events is None or result.total < max_events:
         limit = batch_size if max_events is None else min(batch_size, max_events - result.total)
-        events = db.scalars(
+        candidates = db.scalars(
             select(Event)
-            .where(
-                Event.status == EventStatus.pending,
-                or_(Event.next_retry_at.is_(None), Event.next_retry_at <= func.now()),
-            )
+            .where(Event.status == EventStatus.pending, _DUE)
             .order_by(Event.received_at, Event.id)
             .limit(limit)
-            .with_for_update(skip_locked=True)
         ).all()
-        if not events:
+        if not candidates:
             break
-        event_ids = [event.id for event in events]
+        event_ids: list[UUID] = []  # events claimed (charged an attempt) in this batch
         counts: dict[tuple[date, str], int] = {}
         batch = ProcessingResult()
         try:
-            for event in events:
+            for event in candidates:
+                if event.attempts >= get_settings().event_max_attempts:
+                    # Its last attempt never finished: the worker was lost. Do not run it again.
+                    if _abandon_event(db, event):
+                        batch.failed += 1
+                    continue
+                if not _claim_event(db, event):
+                    continue  # another worker got it first
+                event_ids.append(event.id)
                 outcome = _process_one(db, event)
                 _notify(on_event, "on_event")
                 setattr(batch, outcome, getattr(batch, outcome) + 1)
@@ -345,6 +426,8 @@ def process_pending_events(
         result.retried += batch.retried
         result.failed += batch.failed
         _notify(on_batch, "on_batch")
+        if not event_ids and not batch.failed:
+            break  # everything was taken by other workers: nothing more to do for now
     if result.total:
         logger.info(
             "Processed events: ok=%d retry_scheduled=%d failed=%d",

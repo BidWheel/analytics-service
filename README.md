@@ -146,6 +146,17 @@ application logs instead.
   raises `DataError`/`IntegrityError`, the event becomes `failed` on the first attempt instead of
   using up the whole attempt budget. All other exceptions are treated as transient.
 - A successful attempt clears `last_error`; stats are counted only once, on success.
+- **Poison events (a processor that hangs or kills the worker).** The attempt is counted *before*
+  the processor runs: right before each event the worker claims it with an atomic `UPDATE` in its
+  own committed transaction (`attempts += 1`, and a lease: `next_retry_at = now +
+  EVENT_LEASE_SECONDS`, default 600). If the worker is then killed (e.g. by the watchdog), the
+  rolled-back batch transaction cannot lose the attempt, and the leased event does not sit at the
+  head of the queue. After the lease it is claimed again; once all `EVENT_MAX_ATTEMPTS` attempts
+  were started without an outcome, it becomes `failed` with `last_error` starting with
+  `WorkerLost` and the processor is not run again. Only the event that was running is charged:
+  its batch neighbours are not. Keep `EVENT_LEASE_SECONDS` above the time one event takes.
+  Processing is at-least-once: after a crash, the events of the interrupted batch that were
+  already done are processed again, so custom processors should be idempotent.
 - Re-queue `failed` events (fresh attempt budget, `last_error` kept until the next attempt):
 ```bash
 flask --app wsgi retry-failed                       # all failed events

@@ -475,6 +475,110 @@ def test_persistent_stats_failure_ends_in_failed_after_max_attempts(
     assert len(broken_stats) == MAX_ATTEMPTS  # bounded, not an endless loop
 
 
+class WorkerKilled(BaseException):
+    """Simulates the process dying mid-event (e.g. the watchdog's os._exit): nothing is caught."""
+
+
+class Hangs:
+    def __init__(self):
+        self.calls = 0
+
+    def process(self, db, event):
+        self.calls += 1
+        raise WorkerKilled
+
+
+def _crash_run(db_session):
+    """Run the worker until it "dies" inside the processor; the open transaction is lost."""
+    with pytest.raises(WorkerKilled):
+        process_pending_events(db_session)
+    db_session.rollback()
+
+
+def test_attempt_is_committed_before_the_processor_runs(db_session, make_event):
+    seen = {}
+
+    class Spy:
+        def process(self, db, event):
+            with db_session.get_bind().connect() as other:  # a different connection
+                seen["row"] = other.execute(
+                    select(Event.attempts, Event.next_retry_at).where(Event.id == event.id)
+                ).one()
+
+    event_processing.register_processor("flaky", Spy())
+    event_id = make_event()
+    before = datetime.now(timezone.utc)
+
+    process_pending_events(db_session)
+
+    attempts, lease = seen["row"]
+    assert attempts == 1  # already durable while the processor is still running
+    assert lease >= before + timedelta(seconds=get_settings().event_lease_seconds - 1)
+    event = _get(db_session, event_id)
+    assert (event.status, event.attempts, event.next_retry_at) == (
+        EventStatus.processed, 1, None
+    )
+
+
+def test_poison_event_that_kills_the_worker_ends_up_failed(db_session, make_event):
+    hangs = Hangs()
+    event_processing.register_processor("flaky", hangs)
+    event_id = make_event()
+    healthy = make_event("page_view")
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if attempt > 1:
+            _make_due(db_session, event_id)  # the lease has expired
+        _crash_run(db_session)
+        event = _get(db_session, event_id)
+        assert (event.status, event.attempts) == (EventStatus.pending, attempt)  # not lost
+        assert event.next_retry_at > datetime.now(timezone.utc)  # leased, not first in line
+
+    _make_due(db_session, event_id)
+    result = process_pending_events(db_session)
+
+    event = _get(db_session, event_id)
+    assert event.status == EventStatus.failed
+    assert event.attempts == MAX_ATTEMPTS
+    assert event.last_error.startswith("WorkerLost")
+    assert event.next_retry_at is None
+    assert (result.processed, result.failed) == (1, 1)
+    assert hangs.calls == MAX_ATTEMPTS  # the processor is not run again for the lost event
+    # the healthy neighbour was never charged for the crashes
+    neighbour = _get(db_session, healthy)
+    assert (neighbour.status, neighbour.attempts) == (EventStatus.processed, 1)
+
+
+def test_leased_event_does_not_block_the_queue(db_session, make_event):
+    event_processing.register_processor("flaky", Hangs())
+    poison = make_event()
+    other = make_event("page_view")
+
+    _crash_run(db_session)
+    result = process_pending_events(db_session)  # the worker restarts
+
+    assert result.processed == 1
+    assert _get(db_session, other).status == EventStatus.processed
+    assert _get(db_session, poison).status == EventStatus.pending  # waits for its lease
+
+
+def test_events_claimed_by_another_worker_are_skipped(db_session, make_event):
+    processor = Flaky(failures=0)
+    event_processing.register_processor("flaky", processor)
+    event_id = make_event()
+    db_session.execute(
+        update(Event).where(Event.id == event_id).values(
+            attempts=1, next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=300)
+        )
+    )
+    db_session.commit()
+
+    result = process_pending_events(db_session)
+
+    assert result.total == 0
+    assert processor.calls == 0
+
+
 @pytest.mark.parametrize("error", [
     IntegrityError("stmt", {}, Exception("stats constraint")),
     DataError("stmt", {}, Exception("stats count overflow")),
