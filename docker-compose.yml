@@ -46,6 +46,10 @@ services:
       FLASK_APP: wsgi
     command: ["flask", "process-events", "--watch"]
     restart: unless-stopped
+    # The heartbeat file lives here; tmpfs is emptied on every container restart, so a stale
+    # file from a previous run can never make a dead worker look healthy.
+    tmpfs:
+      - /tmp
     healthcheck:
       # The loop touches a heartbeat file every iteration (<= --interval, 5 s by default).
       test: ["CMD", "flask", "worker-health", "--max-age", "60"]

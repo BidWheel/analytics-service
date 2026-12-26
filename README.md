@@ -199,6 +199,9 @@ The `worker` service has a healthcheck too: the `--watch` loop touches a heartbe
 processed batch (so a long run over a big queue is not mistaken for a hang), and
 `flask --app wsgi worker-health --max-age 60` exits `1` if it is missing or older than that.
 It detects a hung or dead loop, not a database outage (failing iterations still count).
+In compose `/tmp` of the worker is a `tmpfs`, so the heartbeat file is wiped on every container
+restart and a stale file from a previous run cannot make a worker that fails at startup look
+healthy. If you change `WORKER_HEARTBEAT_FILE`, keep it on a tmpfs path too.
 
 `api` and `worker` have `restart: unless-stopped` in `docker-compose.yml`, so a crashed process
 (or a container that exited) is started again. Note that Docker Compose only *reports* the
