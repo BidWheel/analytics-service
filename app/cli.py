@@ -12,6 +12,7 @@ import worker_health as heartbeat_check
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.event_processing import process_pending_events, requeue_failed_events
+from app.watchdog import Watchdog
 
 logger = logging.getLogger(__name__)
 
@@ -59,18 +60,34 @@ def register_cli(app: Flask) -> None:
         stop = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
-        logger.info("Event worker started (interval=%ss, batch_size=%s)", interval, batch_size)
-        while not stop.is_set():
+        watchdog = None
+        timeout = get_settings().worker_watchdog_timeout
+        if timeout > 0:
+            watchdog = Watchdog(timeout)
+            watchdog.start()
+
+        def beat() -> None:
             _touch_heartbeat()
-            try:
-                # Touch after every batch too: one run over a long queue can outlast --max-age.
-                result = _run_once(batch_size, limit, on_batch=_touch_heartbeat)
-            except Exception:
-                logger.exception("Event worker iteration failed")
-            else:
-                if result.total:
-                    continue  # there may be more work: poll again immediately
-            stop.wait(interval)
+            if watchdog is not None:
+                watchdog.beat()
+
+        logger.info("Event worker started (interval=%ss, batch_size=%s, watchdog=%s)",
+                    interval, batch_size, f"{timeout:g}s" if watchdog else "off")
+        try:
+            while not stop.is_set():
+                beat()
+                try:
+                    # Beat after every batch too: one run over a long queue can outlast --max-age.
+                    result = _run_once(batch_size, limit, on_batch=beat)
+                except Exception:
+                    logger.exception("Event worker iteration failed")
+                else:
+                    if result.total:
+                        continue  # there may be more work: poll again immediately
+                stop.wait(interval)
+        finally:
+            if watchdog is not None:
+                watchdog.stop()
         logger.info("Event worker stopped")
 
     @app.cli.command("worker-health")

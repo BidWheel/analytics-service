@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     event_retry_max_delay_seconds: float = 3600.0
     # File the `process-events --watch` worker touches on every loop; used by its healthcheck.
     worker_heartbeat_file: str = "/tmp/worker-heartbeat"
+    # The `--watch` worker exits (so Docker restarts it) if it makes no progress for this many
+    # seconds. Must exceed the slowest batch. 0 disables the watchdog.
+    worker_watchdog_timeout: float = 300.0
 
     @property
     def api_key_list(self) -> list[str]:

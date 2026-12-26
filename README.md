@@ -210,9 +210,15 @@ restart and a stale file from a previous run cannot make a worker that fails at 
 healthy. If you change `WORKER_HEARTBEAT_FILE`, keep it on a tmpfs path too.
 
 `api` and `worker` have `restart: unless-stopped` in `docker-compose.yml`, so a crashed process
-(or a container that exited) is started again. Note that Docker Compose only *reports* the
-`unhealthy` status; it does **not** restart a container that is running but unhealthy (a hung
-worker stays hung). To act on healthchecks use an orchestrator (Kubernetes liveness probes,
+(or a container that exited) is started again. Docker Compose only *reports* the `unhealthy`
+status; it does **not** restart a container that is running but unhealthy. So the worker has a
+built-in watchdog (`app/watchdog.py`): a thread that makes the `--watch` process exit with code 1
+if the loop made no progress (no iteration start and no finished batch) for
+`WORKER_WATCHDOG_TIMEOUT` seconds (default 300, `0` disables it). `restart: unless-stopped` then
+starts it again, with no orchestrator, helper container or `docker.sock` access. Keep the timeout
+above the duration of your slowest batch (a batch is only counted as progress when it finishes),
+and above `WORKER_HEARTBEAT_MAX_AGE`, so the healthcheck reports the problem first. The `api`
+container has no such watchdog: for a hung API use an orchestrator (Kubernetes liveness probes,
 Docker Swarm) or a helper such as `willfarrell/autoheal`.
 
 Gunicorn is configured in `gunicorn.conf.py`;
