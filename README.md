@@ -212,8 +212,13 @@ application logs instead.
   a worker is alive it holds a row lock on the event until its batch commits, and other workers
   skip locked rows (`SKIP LOCKED`), so a slow event is never taken twice. The lock is gone only
   when the worker's connection is (crash, kill), which is exactly when the lease should expire.
-  The one exception is a custom processor that commits the session itself (it must not): that
-  releases the lock, and then only the lease protects the event.
+  A custom processor cannot release that lock: it receives a session wrapper
+  (`ProcessorSession`) whose `commit()`, `rollback()`, `close()`, `begin()`, `reset()`,
+  `invalidate()` and `expunge_all()` raise `PermanentError`. Such an event becomes `failed` at
+  once (no retries, its writes are rolled back, neighbours in the batch are unaffected). Use
+  `db.flush()` and `db.begin_nested()` (savepoints) instead; everything else on the session works
+  as usual. A processor that opens its *own* connection or session is outside this guard, but it
+  does not touch the worker's lock either.
   Processing is at-least-once: after a crash, the events of the interrupted batch that were
   already done are processed again, so custom processors should be idempotent.
 - Re-queue `failed` events (fresh attempt budget, `last_error` kept until the next attempt):

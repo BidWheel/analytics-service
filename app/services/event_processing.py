@@ -59,8 +59,41 @@ class PermanentError(Exception):
 PERMANENT_ERRORS: tuple[type[BaseException], ...] = (PermanentError, DataError, IntegrityError)
 
 
+class ProcessorSession:
+    """The session handed to processors: the worker's session without transaction control.
+
+    A processor runs inside the worker's batch transaction, and that transaction holds the row
+    lock (``FOR UPDATE``) that keeps other workers away from the event. A ``commit()`` (or a
+    ``rollback()``/``close()``) in the processor would release that lock and break the
+    all-or-nothing handling of the batch, so these calls raise ``PermanentError``: calling them is
+    a bug in the processor that a retry cannot fix. Everything else (``execute``, ``add``,
+    ``flush``, ``begin_nested``, ``get``, ...) is passed through to the real session.
+    """
+
+    _FORBIDDEN = ("commit", "rollback", "close", "begin", "reset", "invalidate", "expunge_all")
+
+    def __init__(self, session: Session):
+        object.__setattr__(self, "_session", session)
+
+    def __getattr__(self, name: str):
+        if name in self._FORBIDDEN:
+            def forbidden(*args, **kwargs):
+                raise PermanentError(
+                    f"Session.{name}() is not allowed in an event processor: the worker owns "
+                    "the transaction (use db.flush() or db.begin_nested() instead)"
+                )
+            return forbidden
+        return getattr(self._session, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        setattr(self._session, name, value)
+
+
 class EventProcessor(Protocol):
-    """Pluggable processor, e.g. aggregation, enrichment, validation per event type."""
+    """Pluggable processor, e.g. aggregation, enrichment, validation per event type.
+
+    ``db`` is a ``ProcessorSession``: it must not commit, roll back or close the session.
+    """
 
     def process(self, db: Session, event: Event) -> None: ...
 
@@ -192,13 +225,14 @@ def process_event(db: Session, event: Event) -> None:
 
     Does not commit, does not change the event status and does not touch the daily statistics:
     the worker aggregates those per batch (see ``flush_daily_stats``). The caller owns the
-    transaction.
+    transaction: the processor gets a ``ProcessorSession`` whose ``commit``/``rollback``/``close``
+    raise ``PermanentError``.
     """
     processor = _processors.get(event.event_type)
     if processor is None:
         logger.debug("No processor registered for %s", event.event_type)
     else:
-        processor.process(db, event)
+        processor.process(ProcessorSession(db), event)
 
 
 def _process_one(db: Session, event: Event) -> str:
