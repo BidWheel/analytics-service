@@ -207,6 +207,35 @@ def process_pending_events(
     return result
 
 
+def requeue_failed_event(db: Session, event_id: UUID) -> tuple[Event | None, bool]:
+    """Re-queue one event and report its true state: ``(event, requeued)``.
+
+    Unlike ``requeue_failed_events`` this waits for the row lock instead of skipping it, so a
+    concurrent worker or another retry request cannot make a ``failed`` event look "not failed".
+    The status is read after the lock is acquired (``populate_existing``), so it is current.
+    ``event`` is ``None`` when it does not exist; ``requeued`` is ``False`` when the event was
+    not ``failed`` (the caller decides how to treat ``pending``/``processed``).
+    """
+    event = db.scalars(
+        select(Event)
+        .where(Event.id == event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if event is None:
+        db.rollback()
+        return None, False
+    if event.status != EventStatus.failed:
+        db.rollback()  # release the lock
+        return event, False
+    event.status = EventStatus.pending
+    event.attempts = 0
+    event.next_retry_at = None
+    db.commit()
+    logger.info("Re-queued failed event id=%s", event_id)
+    return event, True
+
+
 def requeue_failed_events(
     db: Session,
     event_ids: list[UUID] | None = None,

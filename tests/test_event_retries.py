@@ -315,6 +315,55 @@ def test_api_retry_rejects_non_failed_event(client, make_event):
     assert response.get_json()["error"]["code"] == "conflict"
 
 
+def test_api_retry_pending_event_is_idempotent_noop(client, db_session, make_event):
+    event_id = make_event(status=EventStatus.pending)
+
+    response = client.post(f"/events/{event_id}/retry")
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "pending"
+
+
+def test_api_retry_twice_is_idempotent(client, make_event):
+    event_id = make_event(status=EventStatus.failed)
+
+    first = client.post(f"/events/{event_id}/retry")
+    second = client.post(f"/events/{event_id}/retry")
+
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert second.get_json()["status"] == "pending"
+
+
+def test_api_retry_waits_for_row_lock_and_reports_true_state(app, client, db_session, make_event):
+    """A concurrent holder of the row must not make a failed event look "not failed"."""
+    import threading
+
+    from app.db.session import SessionLocal
+
+    event_id = make_event(status=EventStatus.failed)
+    holder = db_session.get_bind().connect()
+    tx = holder.begin()
+    holder.execute(select(Event.id).where(Event.id == event_id).with_for_update())
+    responses = []
+
+    def call():
+        threaded_client = app.test_client()
+        threaded_client.environ_base["HTTP_X_API_KEY"] = client.environ_base["HTTP_X_API_KEY"]
+        responses.append(threaded_client.post(f"/events/{event_id}/retry"))
+        SessionLocal.remove()
+
+    thread = threading.Thread(target=call)
+    thread.start()
+    thread.join(timeout=0.5)
+    assert thread.is_alive()  # blocked on the lock instead of answering 409
+    tx.rollback()
+    holder.close()
+    thread.join(timeout=10)
+
+    assert responses[0].status_code == 200
+    assert _get(db_session, event_id).status == EventStatus.pending
+
+
 def test_api_retry_unknown_event_is_404(client):
     response = client.post(f"/events/{uuid.uuid4()}/retry")
 

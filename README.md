@@ -110,7 +110,7 @@ application logs instead.
 flask --app wsgi retry-failed                       # all failed events
 flask --app wsgi retry-failed --event-type click --limit 100
 flask --app wsgi retry-failed --event-id <uuid>     # repeatable
-curl -X POST localhost:8000/events/<id>/retry -H "X-API-Key: $API_KEY"   # 409 unless failed
+curl -X POST localhost:8000/events/<id>/retry -H "X-API-Key: $API_KEY"   # 200 if re-queued or already pending, 409 if processed
 ```
 `process-events` prints `processed=N retried=N failed=N` (`retried` = retries scheduled,
 `failed` = gave up).
