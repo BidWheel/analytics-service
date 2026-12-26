@@ -52,16 +52,9 @@ services:
       - /tmp
     healthcheck:
       # The loop touches a heartbeat file every iteration (<= --interval, 5 s by default).
-      # A bare `python -c` (no Flask/SQLAlchemy/Pydantic import) keeps this check cheap; it is
-      # equivalent to `flask worker-health --max-age 60`. A missing file raises -> exit code 1.
-      test:
-        - CMD
-        - python
-        - -c
-        - >-
-          import os, sys, time;
-          p = os.environ.get('WORKER_HEARTBEAT_FILE', '/tmp/worker-heartbeat');
-          sys.exit(0 if time.time() - os.stat(p).st_mtime <= 60 else 1)
+      # worker_health.py is stdlib-only (no Flask import, so it is cheap) and is the same code
+      # `flask worker-health` runs; the threshold is WORKER_HEARTBEAT_MAX_AGE (default 60 s).
+      test: ["CMD", "python", "worker_health.py"]
       interval: 30s
       timeout: 10s
       start_period: 15s

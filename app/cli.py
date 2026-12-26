@@ -3,12 +3,12 @@ import logging
 import signal
 import sys
 import threading
-import time
 from pathlib import Path
 
 import click
 from flask import Flask
 
+import worker_health as heartbeat_check
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.event_processing import process_pending_events, requeue_failed_events
@@ -74,25 +74,23 @@ def register_cli(app: Flask) -> None:
         logger.info("Event worker stopped")
 
     @app.cli.command("worker-health")
-    @click.option("--max-age", default=60.0, show_default=True, type=click.FloatRange(min=1),
-                  help="Seconds since the last heartbeat after which the worker is unhealthy.")
+    @click.option("--max-age", default=None, type=click.FloatRange(min=1),
+                  help="Seconds since the last heartbeat after which the worker is unhealthy "
+                       "(default: WORKER_HEARTBEAT_MAX_AGE, or 60).")
     def worker_health(max_age):
         """Exit 0 if the --watch worker made progress recently, 1 otherwise (for healthchecks).
 
         The heartbeat is written on every loop iteration (and after every processed batch),
         including failed ones, so this checks
         that the loop is not stuck or dead, not that the database is reachable.
+        The check itself lives in ``worker_health.py``, shared with the compose healthcheck.
         """
-        path = Path(get_settings().worker_heartbeat_file)
-        try:
-            age = time.time() - path.stat().st_mtime
-        except OSError:
-            click.echo("unhealthy: no heartbeat")
+        if max_age is None:
+            max_age = heartbeat_check.default_max_age()
+        healthy, message = heartbeat_check.check(get_settings().worker_heartbeat_file, max_age)
+        click.echo(message)
+        if not healthy:
             sys.exit(1)
-        if age > max_age:
-            click.echo(f"unhealthy: last heartbeat {age:.0f}s ago")
-            sys.exit(1)
-        click.echo(f"healthy: last heartbeat {age:.0f}s ago")
 
     @app.cli.command("retry-failed")
     @click.option("--event-id", "event_ids", multiple=True, type=click.UUID,
