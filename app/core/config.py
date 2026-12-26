@@ -28,10 +28,11 @@ class Settings(BaseSettings):
     event_max_attempts: int = 5
     event_retry_base_delay_seconds: float = 30.0
     event_retry_max_delay_seconds: float = 3600.0
-    # A claimed event is leased to its worker for this long (its attempt is committed before the
-    # processor runs). If the worker dies or hangs, the event is picked up again after the lease.
-    # Must exceed the time one event takes to process.
-    event_lease_seconds: float = 600.0
+    # A claimed event is leased for this long (its attempt is committed before the processor
+    # runs). If the worker dies or hangs, the event is picked up again after the lease, so this is
+    # also the delay of crash recovery: keep it short. A live worker needs no long lease: it holds
+    # a row lock on the event until its batch commits, and other workers skip locked rows.
+    event_lease_seconds: float = 60.0
     # File the `process-events --watch` worker touches on every loop; used by its healthcheck.
     worker_heartbeat_file: str = "/tmp/worker-heartbeat"
     # The `--watch` worker exits (so Docker restarts it) if it makes no progress for this many

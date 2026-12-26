@@ -152,12 +152,18 @@ application logs instead.
 - **Poison events (a processor that hangs or kills the worker).** The attempt is counted *before*
   the processor runs: right before each event the worker claims it with an atomic `UPDATE` in its
   own committed transaction (`attempts += 1`, and a lease: `next_retry_at = now +
-  EVENT_LEASE_SECONDS`, default 600). If the worker is then killed (e.g. by the watchdog), the
+  EVENT_LEASE_SECONDS`, default 60). If the worker is then killed (e.g. by the watchdog), the
   rolled-back batch transaction cannot lose the attempt, and the leased event does not sit at the
-  head of the queue. After the lease it is claimed again; once all `EVENT_MAX_ATTEMPTS` attempts
+  head of the queue. After the lease it is claimed again, so the lease is the delay of crash
+  recovery (a one-off crash costs about a minute); once all `EVENT_MAX_ATTEMPTS` attempts
   were started without an outcome, it becomes `failed` with `last_error` starting with
   `WorkerLost` and the processor is not run again. Only the event that was running is charged:
-  its batch neighbours are not. Keep `EVENT_LEASE_SECONDS` above the time one event takes.
+  its batch neighbours are not. The lease does not have to exceed the time one event takes: while
+  a worker is alive it holds a row lock on the event until its batch commits, and other workers
+  skip locked rows (`SKIP LOCKED`), so a slow event is never taken twice. The lock is gone only
+  when the worker's connection is (crash, kill), which is exactly when the lease should expire.
+  The one exception is a custom processor that commits the session itself (it must not): that
+  releases the lock, and then only the lease protects the event.
   Processing is at-least-once: after a crash, the events of the interrupted batch that were
   already done are processed again, so custom processors should be idempotent.
 - Re-queue `failed` events (fresh attempt budget, `last_error` kept until the next attempt):

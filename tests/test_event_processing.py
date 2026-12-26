@@ -417,6 +417,38 @@ def test_claims_hand_out_different_events_and_charge_one_attempt_each(db_session
     assert [db_session.get(Event, i).attempts for i in (first, second)] == [1, 1]
 
 
+def test_event_of_a_live_worker_is_not_taken_even_after_its_lease_expired(db_session, make_event):
+    """A live worker is protected by its row lock, so the lease can stay short."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import update
+
+    event_id = make_event()
+    db_session.execute(
+        update(Event).where(Event.id == event_id).values(
+            attempts=1, next_retry_at=datetime.now(timezone.utc) - timedelta(seconds=1)
+        )
+    )
+    db_session.commit()
+    holder = db_session.get_bind().connect()
+    tx = holder.begin()
+    holder.execute(select(Event.id).where(Event.id == event_id).with_for_update())
+    try:
+        assert event_processing._claim_next(db_session) is None
+    finally:
+        tx.rollback()
+        holder.close()
+
+    # once the lock is gone (the worker died) the expired lease makes the event claimable
+    assert event_processing._claim_next(db_session) == (event_id, False)
+
+
+def test_default_lease_is_short():
+    from app.core.config import Settings
+
+    assert Settings.model_fields["event_lease_seconds"].default <= 60
+
+
 def test_worker_does_not_wait_for_an_event_another_worker_is_claiming(db_session, make_event):
     from sqlalchemy import text
 
