@@ -2,7 +2,7 @@ import enum
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Date, DateTime, Enum, Index, Integer, String, Text, func
+from sqlalchemy import BigInteger, Date, DateTime, Enum, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,6 +49,12 @@ class Event(Base):
         Index("ix_events_type_occurred_at", "event_type", "occurred_at"),
         Index("ix_events_user_id", "user_id"),
         Index("ix_events_status", "status"),
+        # Worker queue: matches the claim query (pending, oldest first). Partial, so it stays
+        # small and is not touched by events that are processed or failed.
+        Index(
+            "ix_events_pending_queue", "received_at", "id",
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
 

@@ -163,6 +163,11 @@ alembic upgrade head                            # deploy step (or: docker compos
 ```
 Keep migrations backward compatible with the previous app version (add before use, remove after).
 
+Migration `0003` adds the partial index `ix_events_pending_queue (received_at, id) WHERE
+status = 'pending'`, which serves the worker's claim query (pending events, oldest first). It
+only contains events still in the queue, so it stays small however many are processed. On a large
+production table create it with `CREATE INDEX CONCURRENTLY` first to avoid blocking writes.
+
 ## CI/CD
 GitHub Actions (`.github/workflows/`):
 - `ci.yml` (push to `main`, pull requests): `lint` (flake8), `test` (pytest against a Postgres
