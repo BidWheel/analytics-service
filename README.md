@@ -175,7 +175,7 @@ production table create it with `CREATE INDEX CONCURRENTLY` first to avoid block
 
 ## CI/CD
 GitHub Actions (`.github/workflows/`):
-- `ci.yml` (push to `main`, pull requests): `lint` (flake8), `test` (pytest against a Postgres
+- `ci.yml` (push to `main` or `develop`, pull requests): `lint` (flake8), `test` (pytest against a Postgres
   service), `migrations` (`upgrade head` -> `downgrade base` -> `upgrade head` on an empty DB)
   and `docker` (image build, after the other jobs pass).
 - `deploy.yml` (manual): the `migrate` job applies migrations first; the `deploy` job runs only
