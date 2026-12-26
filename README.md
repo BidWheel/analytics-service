@@ -200,6 +200,12 @@ processed batch (so a long run over a big queue is not mistaken for a hang), and
 `flask --app wsgi worker-health --max-age 60` exits `1` if it is missing or older than that.
 It detects a hung or dead loop, not a database outage (failing iterations still count).
 
+`api` and `worker` have `restart: unless-stopped` in `docker-compose.yml`, so a crashed process
+(or a container that exited) is started again. Note that Docker Compose only *reports* the
+`unhealthy` status; it does **not** restart a container that is running but unhealthy (a hung
+worker stays hung). To act on healthchecks use an orchestrator (Kubernetes liveness probes,
+Docker Swarm) or a helper such as `willfarrell/autoheal`.
+
 Gunicorn is configured in `gunicorn.conf.py`;
 tune it with environment variables: `WEB_CONCURRENCY` (workers, default 2), `GUNICORN_THREADS`
 (2), `GUNICORN_TIMEOUT` (30 s), `GUNICORN_GRACEFUL_TIMEOUT` (30 s), `GUNICORN_KEEPALIVE` (5 s),

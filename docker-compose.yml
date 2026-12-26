@@ -33,6 +33,7 @@ services:
       POSTGRES_HOST: db
     ports:
       - "8000:8000"
+    restart: unless-stopped
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -44,6 +45,7 @@ services:
       POSTGRES_HOST: db
       FLASK_APP: wsgi
     command: ["flask", "process-events", "--watch"]
+    restart: unless-stopped
     healthcheck:
       # The loop touches a heartbeat file every iteration (<= --interval, 5 s by default).
       test: ["CMD", "flask", "worker-health", "--max-age", "60"]
