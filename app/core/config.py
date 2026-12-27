@@ -45,6 +45,19 @@ class Settings(BaseSettings):
     # placeholder until it is agreed with the Data Analyst; it must exceed the longest window in
     # which clients may retry (an event_id is free again once its event is deleted).
     event_retention_days: int = 90
+    # Rate limiting (fixed window, counted per API key; failed authentication per client IP).
+    # `memory://` counts per process (every gunicorn worker has its own counters, so the real
+    # limit is up to WEB_CONCURRENCY times higher); use `redis://host:6379/0` for shared counters.
+    rate_limit_enabled: bool = True
+    rate_limit_storage_uri: str = "memory://"
+    rate_limit_write: str = "1200/minute"  # POST, PUT, PATCH, DELETE
+    rate_limit_read: str = "600/minute"  # GET (including /metrics)
+    rate_limit_auth_failures: str = "30/minute"  # wrong or missing API key, per client IP
+    # If the limiter backend (Redis) is down: True = let requests through, False = reject (503).
+    rate_limit_fail_open: bool = True
+    # Number of reverse proxies in front of the API that set X-Forwarded-For. 0 = none: the
+    # header is ignored (it would let clients fake their IP). Behind nginx/ALB set 1.
+    trusted_proxy_count: int = 0
     # File the `process-events --watch` worker touches on every loop; used by its healthcheck.
     worker_heartbeat_file: str = "/tmp/worker-heartbeat"
     # The `--watch` worker exits (so Docker restarts it) if it makes no progress for this many

@@ -2,8 +2,8 @@ import uuid
 
 from flask import Blueprint, jsonify, request
 
-from app.core.auth import require_api_key
 from app.core.errors import AppError, ConflictError, NotFoundError
+from app.core.ratelimit import protect
 from app.db.session import get_db
 from app.models import EventStatus
 from app.schemas.event import EventCreate, EventRead
@@ -13,7 +13,7 @@ from app.services.event_processing import ingest_event, requeue_failed_event
 from app.services.queries import get_event, list_events, list_events_after
 
 bp = Blueprint("events", __name__, url_prefix="/events")
-bp.before_request(require_api_key)
+bp.before_request(protect)
 
 
 @bp.post("")

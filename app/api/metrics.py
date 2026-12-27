@@ -1,12 +1,12 @@
 from flask import Blueprint, Response
 
-from app.core.auth import require_api_key
+from app.core.ratelimit import protect
 from app.db.session import get_db
 from app.services.metrics import CONTENT_TYPE, collect_queue_stats, render_prometheus
 
 bp = Blueprint("metrics", __name__)
 # Not public: Prometheus sends the key as `X-API-Key` (http_headers) or `Authorization: Bearer`.
-bp.before_request(lambda: require_api_key(allow_bearer=True))
+bp.before_request(lambda: protect(allow_bearer=True))
 
 
 @bp.get("/metrics")

@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
 
-from app.core.auth import require_api_key
+from app.core.ratelimit import protect
 from app.db.session import get_db
 from app.schemas.pagination import PageMeta
 from app.schemas.query import DailyReportParams
@@ -8,7 +8,7 @@ from app.schemas.report import DailyReportTotals, DailyStatRead
 from app.services.queries import daily_report
 
 bp = Blueprint("reports", __name__, url_prefix="/reports")
-bp.before_request(require_api_key)
+bp.before_request(protect)
 
 
 @bp.get("/daily")

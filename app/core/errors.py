@@ -23,6 +23,20 @@ class UnauthorizedError(AppError):
     headers = {"WWW-Authenticate": "ApiKey"}
 
 
+class RateLimitError(AppError):
+    status_code = 429
+    code = "rate_limited"
+
+    def __init__(self, message: str, retry_after: int = 1):
+        super().__init__(message)
+        self.headers = {"Retry-After": str(max(1, retry_after))}
+
+
+class ServiceUnavailableError(AppError):
+    status_code = 503
+    code = "service_unavailable"
+
+
 class NotFoundError(AppError):
     status_code = 404
     code = "not_found"

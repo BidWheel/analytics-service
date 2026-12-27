@@ -42,6 +42,8 @@ Behaviour that differs from earlier versions; clients must be updated:
 - `POST /events/<id>/retry` is idempotent: `200` for `failed` and already `pending` events, `409`
   for `processed`.
 - `process-events` prints an extra `retried=N`; events that used to fail at once are now retried.
+- **Rate limiting**: clients can now get `429` (with `Retry-After`) on `/events`, `/reports` and
+  `/metrics`, see "Rate limiting". Back off and retry.
 
 - **New `processing` field** (boolean) on events: `true` means a worker is handling the event
   right now (it holds a live lease). `next_retry_at` now means only "a retry is scheduled for
@@ -58,6 +60,48 @@ empty, every protected request is rejected (fail closed). Generate a key with
 
 `GET /metrics` also requires a key (`X-API-Key`, or `Authorization: Bearer <key>` for scrapers
 that cannot send custom headers; the bearer form is accepted on `/metrics` only).
+
+## Rate limiting
+Protected endpoints (`/events`, `/reports`, `/metrics`; not `/health*`) are rate limited so one
+client cannot flood the API and the database. Fixed windows, counted per API key (a hash of it is
+used, never the key):
+
+| bucket | applies to | default (`.env`) |
+|---|---|---|
+| read | `GET`/`HEAD`/`OPTIONS`, shared by `/events`, `/reports`, `/metrics` | `RATE_LIMIT_READ=600/minute` |
+| write | `POST` (and other methods), e.g. `POST /events`, `POST /events/<id>/retry` | `RATE_LIMIT_WRITE=1200/minute` |
+| auth failures | missing or wrong key, counted **per client IP** | `RATE_LIMIT_AUTH_FAILURES=30/minute` |
+
+Reads and writes have separate buckets, so a burst of writes does not block reading. Requests
+with a bad key never create a per-key bucket (otherwise anyone could create unlimited buckets);
+the per-IP failure limit also slows down key guessing. Limits are written as `N/second`,
+`N/minute`, `N/hour`, `N/day`; an invalid value stops the app at startup.
+
+- Over the limit: `429` `rate_limited` in the common error format, with `Retry-After` (seconds).
+  Allowed responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`
+  (Unix time). Clients should back off on `429` and retry after `Retry-After`; ingestion is
+  idempotent, so the retry is safe.
+- Fixed windows allow a burst of up to twice the limit around a window boundary.
+- **Where the counters live** (`RATE_LIMIT_STORAGE_URI`):
+  - `memory://` (default, nothing extra to run): counters are **per process**. With
+    `WEB_CONCURRENCY` gunicorn workers, and more so with several containers, the effective limit
+    is the configured one multiplied by that number, and counters reset on restart. A warning is
+    logged at startup. Fine for one container as a safety net.
+  - `redis://host:6379/0`: shared and exact across all workers and containers. In compose:
+    `docker compose --profile redis up` and set `RATE_LIMIT_STORAGE_URI=redis://redis:6379/0`.
+    If Redis is down, requests are let through (`RATE_LIMIT_FAIL_OPEN=true`, default: an
+    outage of the limiter should not take ingestion down) or rejected with `503`
+    (`RATE_LIMIT_FAIL_OPEN=false`); the error is logged either way.
+- **Behind a reverse proxy / load balancer** every request seems to come from the proxy, which
+  would put all failed-auth requests into one bucket. Set `TRUSTED_PROXY_COUNT` to the number of
+  proxies that append to `X-Forwarded-For` (1 for a single nginx/ALB) and the real client address
+  is used. Keep it `0` (default) when the API is exposed directly: `X-Forwarded-For` is then
+  ignored, because a client could fake it to get a fresh bucket. If you have a proxy or API
+  gateway, it can also enforce limits before requests reach the app (e.g. nginx `limit_req`);
+  this app-level limit is then a second line of defence.
+- `RATE_LIMIT_ENABLED=false` turns everything off. Limits are generous defaults: tune them to
+  the real traffic of your busiest client (a scraper needs few requests, an ingesting client
+  more; set `RATE_LIMIT_WRITE` accordingly or batch events on the client).
 
 ## Metrics
 `GET /metrics` (Prometheus text format) reports the state of the processing queue. The values are

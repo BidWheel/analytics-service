@@ -14,6 +14,19 @@ services:
       interval: 5s
       retries: 10
 
+  # Optional shared counters for rate limiting (`docker compose --profile redis up` and set
+  # RATE_LIMIT_STORAGE_URI=redis://redis:6379/0). Without it the limits are counted per process.
+  # No published port and no persistence: the counters are disposable.
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
   # One-off deploy step: applies DB migrations and exits. api and worker wait for it.
   migrate:
     build: .

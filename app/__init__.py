@@ -7,6 +7,7 @@ from app.cli import register_cli
 from app.core.config import get_settings
 from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
+from app.core.ratelimit import init_rate_limit
 from app.db.session import SessionLocal
 
 
@@ -21,6 +22,7 @@ def create_app() -> Flask:
             "API_KEYS is not set: all /events and /reports requests will be rejected"
         )
     register_error_handlers(app)
+    init_rate_limit(app)
     app.register_blueprint(health.bp)
     app.register_blueprint(events.bp)
     app.register_blueprint(reports.bp)
