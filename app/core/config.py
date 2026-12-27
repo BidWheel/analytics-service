@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     # the death of a worker either way; only a crash of Postgres itself can lose the last few
     # claims, and then those events are simply processed again.
     event_claim_async_commit: bool = True
+    # Retention: `purge-events` deletes events received more than this many days ago. 90 is a
+    # placeholder until it is agreed with the Data Analyst; it must exceed the longest window in
+    # which clients may retry (an event_id is free again once its event is deleted).
+    event_retention_days: int = 90
     # File the `process-events --watch` worker touches on every loop; used by its healthcheck.
     worker_heartbeat_file: str = "/tmp/worker-heartbeat"
     # The `--watch` worker exits (so Docker restarts it) if it makes no progress for this many

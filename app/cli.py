@@ -13,6 +13,7 @@ from app import worker_health as heartbeat_check
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.event_processing import process_pending_events, requeue_failed_events
+from app.services.retention import purge_events
 from app.watchdog import Watchdog
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,35 @@ def register_cli(app: Flask) -> None:
         click.echo(message)
         if not healthy:
             sys.exit(1)
+
+    @app.cli.command("purge-events")
+    @click.option("--older-than-days", default=None, type=click.IntRange(min=1),
+                  help="Delete events received more than this many days ago "
+                       "(default: EVENT_RETENTION_DAYS).")
+    @click.option("--batch-size", default=1000, show_default=True, type=click.IntRange(min=1),
+                  help="Rows deleted per transaction.")
+    @click.option("--include-failed", is_flag=True,
+                  help="Also delete failed events (kept by default: they need attention).")
+    @click.option("--dry-run", is_flag=True, help="Only count what would be deleted.")
+    def purge_events_command(older_than_days, batch_size, include_failed, dry_run):
+        """Retention: delete old processed events in batches (pending ones are never deleted).
+
+        daily_event_stats is kept, so the reports are unaffected.
+        """
+        days = older_than_days or get_settings().event_retention_days
+        if days < 1:
+            raise click.UsageError("EVENT_RETENTION_DAYS must be at least 1")
+        db = SessionLocal()
+        try:
+            count = purge_events(
+                db, days, batch_size=batch_size, include_failed=include_failed, dry_run=dry_run
+            )
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            SessionLocal.remove()
+        click.echo(f"{'would_delete' if dry_run else 'deleted'}={count} older_than_days={days}")
 
     @app.cli.command("retry-failed")
     @click.option("--event-id", "event_ids", multiple=True, type=click.UUID,

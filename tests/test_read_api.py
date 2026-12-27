@@ -38,7 +38,8 @@ def test_list_events_empty(client):
     assert response.status_code == 200
     assert response.get_json() == {
         "items": [],
-        "pagination": {"page": 1, "page_size": 50, "total": 0, "pages": 0},
+        "pagination": {"page": 1, "page_size": 50, "total": 0, "pages": 0,
+                       "next_cursor": None},
     }
 
 
@@ -101,7 +102,10 @@ def test_pagination_pages_do_not_overlap(client, add_events):
     assert _ids(second) == ids[2:4]
     assert _ids(last) == ids[4:5]
     assert beyond.get_json()["items"] == []
-    assert first.get_json()["pagination"] == {"page": 1, "page_size": 2, "total": 5, "pages": 3}
+    pagination = first.get_json()["pagination"]
+    assert pagination.pop("next_cursor")  # offset pages carry a cursor to switch to keyset mode
+    assert pagination == {"page": 1, "page_size": 2, "total": 5, "pages": 3}
+    assert last.get_json()["pagination"]["next_cursor"] is None
     assert beyond.get_json()["pagination"]["total"] == 5
 
 

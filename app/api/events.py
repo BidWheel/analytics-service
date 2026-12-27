@@ -7,10 +7,10 @@ from app.core.errors import AppError, ConflictError, NotFoundError
 from app.db.session import get_db
 from app.models import EventStatus
 from app.schemas.event import EventCreate, EventRead
-from app.schemas.pagination import PageMeta
-from app.schemas.query import EventFilters
+from app.schemas.pagination import CursorMeta, EventPageMeta, PageMeta
+from app.schemas.query import EventFilters, encode_cursor
 from app.services.event_processing import ingest_event, requeue_failed_event
-from app.services.queries import get_event, list_events
+from app.services.queries import get_event, list_events, list_events_after
 
 bp = Blueprint("events", __name__, url_prefix="/events")
 bp.before_request(require_api_key)
@@ -29,11 +29,34 @@ def create_event():
 
 @bp.get("")
 def list_events_endpoint():
+    """Newest first. Two pagination modes:
+
+    - offset (default): ``page``/``page_size``; the response has ``total``/``pages`` and a
+      ``next_cursor`` to switch to keyset mode.
+    - keyset: ``cursor`` (``cursor=`` alone starts at the newest event); the cost does not grow
+      with depth and there is no ``total``.
+    """
     filters = EventFilters.model_validate(request.args.to_dict())  # -> 422 on bad params
-    events, total = list_events(get_db(), filters)
+    db = get_db()
+    if filters.cursor is not None:
+        events, has_more = list_events_after(db, filters)
+        pagination = CursorMeta(
+            page_size=filters.page_size,
+            has_more=has_more,
+            next_cursor=encode_cursor(events[-1].occurred_at, events[-1].id) if has_more else None,
+        )
+    else:
+        events, total = list_events(db, filters)
+        base = PageMeta.build(filters.page, filters.page_size, total)
+        has_more = filters.page < base.pages
+        pagination = EventPageMeta(
+            **base.model_dump(),
+            next_cursor=encode_cursor(events[-1].occurred_at, events[-1].id)
+            if has_more and events else None,
+        )
     return jsonify(
         items=[EventRead.model_validate(e).model_dump(mode="json") for e in events],
-        pagination=PageMeta.build(filters.page, filters.page_size, total).model_dump(),
+        pagination=pagination.model_dump(),
     )
 
 

@@ -138,6 +138,24 @@ All list endpoints are paginated with `page` (default 1) and `page_size` (defaul
 and return `{"items": [...], "pagination": {"page", "page_size", "total", "pages"}}`.
 Invalid or unknown query parameters give `422` in the common error format.
 
+### Keyset (cursor) pagination of `GET /events`
+Offset pagination gets slower the deeper the page (the database walks and discards all skipped
+rows) and counts all matching rows on every request. For large tables, or to export everything,
+use a cursor instead of `page`:
+- Start with `GET /events?cursor=&page_size=200` (an empty `cursor` means "from the newest").
+- The response is `{"items": [...], "pagination": {"page_size", "has_more", "next_cursor"}}`.
+  While `has_more` is `true`, send `next_cursor` as `cursor` to get the next page; it is `null`
+  on the last page. There is no `total`.
+- The cursor is opaque (the sort key `(occurred_at, id)` of the last event, base64url). Treat it
+  as a string. A malformed one gives `422`; `cursor` cannot be combined with `page`.
+- The cost per page is constant (index `ix_events_occurred_at_id`, no sort), and events inserted
+  while you walk do not shift or repeat the pages you have not read yet. Filters work as usual;
+  keep the same filters for the whole walk.
+- Offset responses of `GET /events` now also carry `pagination.next_cursor`, so a client can read
+  the first page by offset and continue by cursor.
+- Needs migration `0005`. `GET /reports/daily` stays offset-paginated: it has one row per day and
+  event type, which stays small.
+
 `GET /events` — newest first (by `occurred_at`). Optional filters: `event_type`, `source`,
 `user_id`, `session_id`, `status` (`pending|processed|failed`), `occurred_from` (inclusive) and
 `occurred_to` (exclusive); the latter two are timezone-aware ISO datetimes (URL-encode `+`,
@@ -153,6 +171,33 @@ Only processed events are counted, so run the worker first.
 curl -H "X-API-Key: $API_KEY" "localhost:8000/events?event_type=click&status=processed&page=2&page_size=20"
 curl -H "X-API-Key: $API_KEY" "localhost:8000/reports/daily?date_from=2026-12-01&date_to=2026-12-31"
 ```
+
+## Retention
+The `events` table grows without bound, so old events are removed by a command meant to run from
+a scheduler (cron, Kubernetes CronJob, ...), e.g. daily:
+```bash
+flask --app wsgi purge-events --dry-run                 # how many would go
+flask --app wsgi purge-events                           # delete (older than EVENT_RETENTION_DAYS)
+flask --app wsgi purge-events --older-than-days 30 --batch-size 500 --include-failed
+```
+It prints `deleted=N older_than_days=D`.
+- **Retention period:** `EVENT_RETENTION_DAYS` (default **90**, `--older-than-days` overrides).
+  90 is a placeholder: the real value has to be agreed with the Data Analyst.
+- Age is measured from `received_at` (when the service stored the event), not `occurred_at`, so a
+  late-arriving event is not deleted the moment it arrives.
+- Only `processed` events are deleted. `pending` events never are (they are not counted yet);
+  `failed` ones are kept for investigation unless `--include-failed` is given.
+- `daily_event_stats` is **not** touched: it is the compact long-term aggregate, so reports stay
+  correct after the raw events are gone. Only the detail (`GET /events`) disappears.
+- Deletion is done in batches (`--batch-size`, default 1000), each in its own committed
+  transaction, oldest first, skipping rows locked by others (the next run catches them). An
+  interrupted run keeps what it already deleted, and it does not block ingestion or the workers.
+- **Interaction with deduplication:** once an event is deleted, its `event_id` (and its content
+  hash id) is free again, and a late retry of it would be stored as a new event and counted a
+  second time. Keep the retention period longer than the longest window in which any client
+  can retry.
+- Index `ix_events_received_at` (migration `0005`) serves the purge. On a huge production table
+  create the new indexes with `CREATE INDEX CONCURRENTLY` first.
 
 ## Event processing
 `POST /events` stores events as `pending`. The worker command picks them up (oldest first),

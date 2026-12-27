@@ -52,6 +52,10 @@ class Event(Base):
         Index("ix_events_type_occurred_at", "event_type", "occurred_at"),
         Index("ix_events_user_id", "user_id"),
         Index("ix_events_status", "status"),
+        # Keyset pagination of GET /events (newest first = this index read backwards).
+        Index("ix_events_occurred_at_id", "occurred_at", "id"),
+        # Retention purge: oldest received first.
+        Index("ix_events_received_at", "received_at"),
         # Worker queue: matches the claim query (pending, oldest first). Partial, so it stays
         # small and is not touched by events that are processed or failed.
         Index(

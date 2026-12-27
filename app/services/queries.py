@@ -1,7 +1,7 @@
 """Read-side queries: event listing and daily reports."""
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.models import DailyEventStat, Event
@@ -12,8 +12,7 @@ def get_event(db: Session, event_id: uuid.UUID) -> Event | None:
     return db.get(Event, event_id)
 
 
-def list_events(db: Session, filters: EventFilters) -> tuple[list[Event], int]:
-    """Events matching the filters, newest (by ``occurred_at``) first, plus the total count."""
+def _event_conditions(filters: EventFilters) -> list:
     conditions = []
     for column in ("event_type", "source", "user_id", "session_id", "status"):
         value = getattr(filters, column)
@@ -23,7 +22,15 @@ def list_events(db: Session, filters: EventFilters) -> tuple[list[Event], int]:
         conditions.append(Event.occurred_at >= filters.occurred_from)
     if filters.occurred_to is not None:
         conditions.append(Event.occurred_at < filters.occurred_to)
+    return conditions
 
+
+def list_events(db: Session, filters: EventFilters) -> tuple[list[Event], int]:
+    """Events matching the filters, newest (by ``occurred_at``) first, plus the total count.
+
+    Offset pagination: simple, but the cost grows with the page number and every request counts.
+    """
+    conditions = _event_conditions(filters)
     total = db.scalar(select(func.count()).select_from(Event).where(*conditions)) or 0
     items = db.scalars(
         select(Event)
@@ -33,6 +40,31 @@ def list_events(db: Session, filters: EventFilters) -> tuple[list[Event], int]:
         .offset(filters.offset)
     ).all()
     return list(items), total
+
+
+def list_events_after(db: Session, filters: EventFilters) -> tuple[list[Event], bool]:
+    """Keyset pagination: one page of events strictly after ``filters.cursor`` in the order
+    ``(occurred_at, id)`` descending, plus whether more events follow.
+
+    The cost is independent of how deep the page is (an index range scan on
+    ``ix_events_occurred_at_id``) and no total is counted. One extra row is fetched to find out
+    whether there is a next page.
+    """
+    conditions = _event_conditions(filters)
+    key = filters.cursor_key
+    if key is not None:
+        occurred_at, event_id = key
+        conditions.append(
+            tuple_(Event.occurred_at, Event.id)
+            < tuple_(literal(occurred_at, Event.occurred_at.type), literal(event_id, Event.id.type))
+        )
+    rows = list(db.scalars(
+        select(Event)
+        .where(*conditions)
+        .order_by(Event.occurred_at.desc(), Event.id.desc())
+        .limit(filters.page_size + 1)
+    ).all())
+    return rows[: filters.page_size], len(rows) > filters.page_size
 
 
 def daily_report(
