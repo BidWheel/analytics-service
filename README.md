@@ -28,7 +28,7 @@ alembic upgrade head
 flask --app wsgi run --debug --port 8000
 ```
 Health: `GET /health/live`, `GET /health/ready` (alias `GET /health`) · Ingest: `POST /events` ·
-Read: `GET /events`, `GET /events/<id>` · Report: `GET /reports/daily`
+Read: `GET /events`, `GET /events/<id>` · Report: `GET /reports/daily` · Metrics: `GET /metrics`
 
 ## API changes for consumers
 Behaviour that differs from earlier versions; clients must be updated:
@@ -55,6 +55,45 @@ Keys are configured with `API_KEYS` (comma-separated, so keys can be rotated wit
 A missing/invalid key gives `401` (`unauthorized`) in the common error format. If `API_KEYS` is
 empty, every protected request is rejected (fail closed). Generate a key with
 `python -c "import secrets; print(secrets.token_urlsafe(32))"` and always use HTTPS in production.
+
+`GET /metrics` also requires a key (`X-API-Key`, or `Authorization: Bearer <key>` for scrapers
+that cannot send custom headers; the bearer form is accepted on `/metrics` only).
+
+## Metrics
+`GET /metrics` (Prometheus text format) reports the state of the processing queue. The values are
+read from the `events` table on every scrape, so they are right whichever process (any gunicorn
+worker, any event worker) changed the data, and no extra dependency or shared state is needed.
+
+| metric (gauge) | meaning |
+|---|---|
+| `analytics_events_pending` | all `pending` events (ready + processing + retry scheduled) |
+| `analytics_events_ready` | pending events a worker could take right now: the queue depth |
+| `analytics_events_processing` | pending events leased by a worker (`processing: true` in the API) |
+| `analytics_events_retry_scheduled` | pending events waiting for their retry backoff |
+| `analytics_events_failed` | events in `failed` (needs attention: `retry-failed` / `POST /events/<id>/retry`) |
+| `analytics_oldest_ready_event_age_seconds` | processing lag: age of the oldest ready event, `0` if none |
+
+Notes:
+- The lag ignores leased and retry-scheduled events: a lagging queue means events are ready but
+  nobody takes them (workers stopped, too few, too slow). A growing `failed` or
+  `retry_scheduled` points at failing processing instead.
+- `processed` events are deliberately not counted: that count would scan the ever-growing table
+  on each scrape. `pending` is served by the partial index `ix_events_pending_queue`, `failed`
+  by `ix_events_status`. Totals per day are in `GET /reports/daily`.
+- No error text or event data is exposed. If the database is down the scrape fails (`500`).
+- Not covered yet: HTTP request metrics and per-run worker counters (the worker has no HTTP
+  port); events per second can be derived from the growth of the other series.
+
+Prometheus scrape config (the key is a secret, keep it in a file):
+```yaml
+scrape_configs:
+  - job_name: analytics-service
+    metrics_path: /metrics
+    authorization: {type: Bearer, credentials_file: /etc/prometheus/analytics_api_key}
+    static_configs: [{targets: ["api:8000"]}]
+```
+Suggested alerts: `analytics_events_failed > 0` for 5m; `analytics_oldest_ready_event_age_seconds
+> 300` for 5m (workers stalled or too slow); `analytics_events_ready` growing for 15m.
 
 ## Event validation
 `POST /events` body (unknown fields are rejected with `422`):
