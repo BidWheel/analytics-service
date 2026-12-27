@@ -140,6 +140,47 @@ def test_retry_after_processing_keeps_status_and_stats(client, valid_event, db_s
     assert stat.count == 1
 
 
+def test_duplicate_response_says_how_it_was_deduplicated(client, valid_event):
+    by_content = client.post("/events", json=valid_event)
+    merged = client.post("/events", json=valid_event)
+    body = {**valid_event, "event_type": "view", "event_id": str(uuid.uuid4())}
+    client.post("/events", json=body)
+    by_id = client.post("/events", json=body)
+
+    assert "X-Deduplicated" not in by_content.headers
+    assert merged.headers["X-Deduplicated"] == "content"
+    assert by_id.headers["X-Deduplicated"] == "event_id"
+
+
+def test_dedup_by_content_can_be_switched_off(client, valid_event, db_session, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "dedup_by_content", False)
+
+    first = client.post("/events", json=valid_event)
+    second = client.post("/events", json=valid_event)
+
+    assert (first.status_code, second.status_code) == (201, 201)
+    assert first.get_json()["id"] != second.get_json()["id"]
+    assert "X-Deduplicated" not in second.headers
+    assert _count_events(db_session) == 2
+
+
+def test_dedup_switch_off_keeps_client_event_id_idempotent(
+    client, valid_event, db_session, monkeypatch
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "dedup_by_content", False)
+    body = {**valid_event, "event_id": str(uuid.uuid4())}
+
+    first = client.post("/events", json=body)
+    second = client.post("/events", json=body)
+
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert _count_events(db_session) == 1
+
+
 def test_concurrent_retries_create_a_single_event(app, valid_event, db_session):
     body = {**valid_event, "event_id": str(uuid.uuid4())}
 

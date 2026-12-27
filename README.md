@@ -39,6 +39,9 @@ Behaviour that differs from earlier versions; clients must be updated:
 - **A repeated `POST /events` returns `200`, not `201`**, with the already stored event (also for
   events sent without `event_id`, see below). Only the first, new event gives `201`. Treat both as
   success. A reused `event_id` with different content gives `409`.
+- A repeated `POST /events` (`200`) now carries the header `X-Deduplicated`: `event_id` (matched by
+  the client's id) or `content` (merged with an identical event that was sent without `event_id`).
+  Log it to see how often events are merged, see "Deduplication: decision for consumers".
 - `POST /events/<id>/retry` is idempotent: `200` for `failed` and already `pending` events, `409`
   for `processed`.
 - `process-events` prints an extra `retried=N`; events that used to fail at once are now retried.
@@ -176,6 +179,19 @@ Limitations of the content-based deduplication:
   `event_id` is a reliable guarantee; **send one whenever events can be identical**.
 - The two modes are independent: an event sent with `event_id` and the same event sent without
   it get different ids and are **stored twice**. Pick one mode per event source and keep to it.
+
+Every `200` on `POST /events` has the header `X-Deduplicated: event_id` or `content`, so a client
+can see whether (and why) nothing new was stored. `201` has no such header.
+
+### Deduplication: decision for consumers
+Whether identical events without `event_id` should be merged is a business decision that has to be
+agreed with the API consumers; it is still **open**. Until then the default is unchanged:
+`DEDUP_BY_CONTENT=true`. Setting `DEDUP_BY_CONTENT=false` stops merging events without `event_id`
+(each gets a random id; blind retries then create duplicates and inflate reports), while requests
+with `event_id` stay idempotent. Do not switch it before consumers send `event_id`. Options, the
+questions to ask each consumer and a decision log are in
+[`docs/dedup-consumer-decision.md`](docs/dedup-consumer-decision.md). Changing the setting does not
+re-id events that are already stored.
 
 ## Reading data
 All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)

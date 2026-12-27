@@ -145,7 +145,12 @@ def ingest_event(db: Session, data: EventCreate) -> tuple[Event, bool]:
     ``created=False``. Reusing an ``event_id`` with different content raises ``ConflictError``.
     """
     values = data.model_dump(exclude={"event_id"})
-    event_id = data.event_id or content_event_id(values)
+    if data.event_id is not None:
+        event_id = data.event_id
+    elif get_settings().dedup_by_content:
+        event_id = content_event_id(values)
+    else:
+        event_id = uuid.uuid4()
 
     stmt = (
         insert(Event)
@@ -164,7 +169,11 @@ def ingest_event(db: Session, data: EventCreate) -> tuple[Event, bool]:
         raise ConflictError(
             f"Event {event_id} already exists with different content"
         )
-    logger.info("Duplicate event ignored id=%s", event.id)
+    logger.info(
+        "Duplicate event ignored id=%s mode=%s",
+        event.id,
+        "event_id" if data.event_id is not None else "content",
+    )
     return event, False
 
 

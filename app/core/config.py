@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     # placeholder until it is agreed with the Data Analyst; it must exceed the longest window in
     # which clients may retry (an event_id is free again once its event is deleted).
     event_retention_days: int = 90
+    # Deduplication of events sent WITHOUT `event_id`: True = the id is derived from the event
+    # content (identical events merge into one), False = a random id (such events are never
+    # merged; only a client `event_id` deduplicates). Keep True until consumers agree otherwise,
+    # see "Deduplication: decision for consumers" in the README.
+    dedup_by_content: bool = True
     # Rate limiting (fixed window, counted per API key; failed authentication per client IP).
     # `memory://` counts per process (every gunicorn worker has its own counters, so the real
     # limit is up to WEB_CONCURRENCY times higher); use `redis://host:6379/0` for shared counters.

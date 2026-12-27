@@ -24,7 +24,12 @@ def create_event():
     data = EventCreate.model_validate(body)  # ValidationError -> 422 handler
     event, created = ingest_event(get_db(), data)
     # 201 for a new event, 200 when an idempotent retry hit an already stored event
-    return jsonify(EventRead.model_validate(event).model_dump(mode="json")), 201 if created else 200
+    response = jsonify(EventRead.model_validate(event).model_dump(mode="json"))
+    if created:
+        return response, 201
+    # Tell the client why nothing new was stored: matched by its own event_id or merged by content.
+    response.headers["X-Deduplicated"] = "event_id" if data.event_id is not None else "content"
+    return response, 200
 
 
 @bp.get("")
