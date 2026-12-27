@@ -466,9 +466,21 @@ GitHub Actions (`.github/workflows/`):
 - `ci.yml` (push to `main` or `develop`, pull requests): `lint` (flake8), `test` (pytest against a Postgres
   service), `migrations` (`upgrade head` -> `downgrade base` -> `upgrade head` on an empty DB)
   and `docker` (image build, after the other jobs pass).
-- `deploy.yml` (manual): the `migrate` job applies migrations first; the `deploy` job runs only
-  if it succeeded. The rollout command is a placeholder to replace with the real one. Set the
-  `POSTGRES_*` secrets in the GitHub environments (`staging`, `production`).
+- `deploy.yml` (manual, choose `staging` or `production`), three jobs in order:
+  1. `build` builds the image and pushes it to GitHub Container Registry
+     (`ghcr.io/<owner>/<repo>`, lowercased) with the built-in `GITHUB_TOKEN`; no extra secrets.
+     Tags: immutable `sha-<full commit sha>` and the moving `<environment>` tag. Layers are cached
+     in the GitHub Actions cache. It runs first, so a broken build stops the deploy before the DB
+     is touched.
+  2. `migrate` applies migrations (needs `build`); one run per environment at a time.
+  3. `deploy` runs only if both succeeded and gets the image as an immutable `name@digest`
+     reference. **The rollout itself is still a placeholder** (it prints the image and a
+     warning): the target platform (SSH + Compose, Kubernetes, ECS, ...) is not chosen. Replace
+     the step with the real command; the comments in the workflow show examples.
+  Set the `POSTGRES_*` secrets in the GitHub environments (`staging`, `production`). If the
+  repository's package visibility is private, the server or cluster needs credentials to pull
+  from GHCR. The first push creates the package; if the organization restricts it, allow the
+  repository in the package settings ("Manage Actions access").
 
 ## Notes
 The initial schema is a draft; it must be confirmed with the Data Analyst
