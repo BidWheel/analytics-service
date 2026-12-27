@@ -184,14 +184,15 @@ Every `200` on `POST /events` has the header `X-Deduplicated: event_id` or `cont
 can see whether (and why) nothing new was stored. `201` has no such header.
 
 ### Deduplication: decision for consumers
-Whether identical events without `event_id` should be merged is a business decision that has to be
-agreed with the API consumers; it is still **open**. Until then the default is unchanged:
-`DEDUP_BY_CONTENT=true`. Setting `DEDUP_BY_CONTENT=false` stops merging events without `event_id`
-(each gets a random id; blind retries then create duplicates and inflate reports), while requests
-with `event_id` stay idempotent. Do not switch it before consumers send `event_id`. Options, the
-questions to ask each consumer and a decision log are in
-[`docs/dedup-consumer-decision.md`](docs/dedup-consumer-decision.md). Changing the setting does not
-re-id events that are already stored.
+**Decided (2026-12-27): phased path.** Now the behaviour is unchanged (`DEDUP_BY_CONTENT=true`):
+identical events without `event_id` are merged, visible through the `X-Deduplicated: content`
+header. Consumers are asked to log that header and to start sending `event_id`; once every
+consumer does, `event_id` becomes mandatory (`422` without it) in a separate release. Setting
+`DEDUP_BY_CONTENT=false` is **not** the plan: events without `event_id` would never be merged, so
+blind retries create duplicates and inflate reports (requests with `event_id` stay idempotent
+either way). Do not switch it. The options, the questions for each consumer and the decision log
+are in [`docs/dedup-consumer-decision.md`](docs/dedup-consumer-decision.md). Changing the setting
+does not re-id events that are already stored.
 
 ## Reading data
 All list endpoints are paginated with `page` (default 1) and `page_size` (default 50, max 200)

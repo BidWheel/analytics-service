@@ -1,7 +1,9 @@
 # Deduplication of events without `event_id`: decision for consumers
 
-Status: **open, to be agreed with the API consumers** (owner: service team + Data Analyst).
-Until a decision is made the service keeps the current behaviour (`DEDUP_BY_CONTENT=true`).
+Status: **decided (2026-12-27): phased path, option A now, option C later** (owner: service team +
+Data Analyst). The service keeps the current behaviour (`DEDUP_BY_CONTENT=true`) until every
+consumer sends `event_id`; see the decision log at the end. Consumer answers are still being
+collected.
 
 ## Current behaviour
 - `POST /events` with `event_id`: idempotent by that id. Repeat gives `200` and the header
@@ -39,4 +41,5 @@ Recommended path (phased, nothing breaks at any step):
 ## Decision log
 | date | consumer | answers / decision |
 |---|---|---|
-| | | |
+| 2026-12-27 | service team | **Decision:** follow the recommended phased path. <br>1. **Now (option A):** keep `DEDUP_BY_CONTENT=true`; no code change, nothing breaks. Announce the `X-Deduplicated` header to consumers and ask them to log it and start sending `event_id`. <br>2. **Collect** each consumer's answers to the questions above (add one row per consumer below). <br>3. **Later (option C):** when every consumer sends `event_id`, make it mandatory (`422` without it) in a separate release. Option B (`DEDUP_BY_CONTENT=false`) is rejected: it inflates reports on blind retries. |
+| | _consumer_ | _answers: event_id from when / identical events possible / `occurred_at` precision / retry window / relies on 200 vs 201_ |
